@@ -1,0 +1,30 @@
+# Secrets — never commit
+.env
+service_account.json
+*.pem
+*.key
+
+# User data
+config.json
+output/
+uploads/
+swyft/
+*.db
+*.db-shm
+*.db-wal
+seen_items.csv
+listed_items.csv
+
+# Original files with embedded credentials — never ship
+core/config_v1_ORIGINAL_DO_NOT_SHIP.py
+core/main_v1_ORIGINAL.py
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS
+.DS_Store
+Thumbs.db

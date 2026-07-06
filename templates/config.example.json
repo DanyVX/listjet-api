@@ -1,0 +1,63 @@
+{
+  "store": {
+    "name": "My eBay Store",
+    "marketplace": "EBAY_US",
+    "country": "US",
+    "currency": "USD",
+    "site_id": "US"
+  },
+
+  "supplier": {
+    "seller_id": "PUT_SUPPLIER_EBAY_USERNAME_HERE",
+    "notes": "The eBay seller you source items from"
+  },
+
+  "search": {
+    "default_max_items": 50,
+    "default_condition": null,
+    "exclude_title_keywords": ["damaged", "for parts", "broken"]
+  },
+
+  "pricing": {
+    "source_buffer": 1.00,
+    "price_offset": 0.30,
+    "ad_rate": 0.00,
+    "marketplace_fee": 0.1325,
+    "other_deduction": 0.00,
+    "target_profit": 0.15,
+    "round_to": 0.01
+  },
+
+  "shipping": {
+    "type": "Flat",
+    "service": "USPSPriority",
+    "cost": "0.00",
+    "dispatch_days": "3"
+  },
+
+  "returns": {
+    "accepted": "ReturnsAccepted",
+    "within": "Days_30",
+    "paid_by": "Seller",
+    "refund_option": "MoneyBack"
+  },
+
+  "categories": {
+    "keyword_map": {
+      "example keyword": "12345"
+    },
+    "fallback_category": ""
+  },
+
+  "output": {
+    "dir_uploads": "output/uploads",
+    "dir_tracking": "output/tracking"
+  },
+
+  "google_sheets": {
+    "enabled": false,
+    "sheet_id": "",
+    "tab": "",
+    "service_account_file": ""
+  }
+}

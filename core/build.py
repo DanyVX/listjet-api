@@ -1,0 +1,675 @@
+"""
+build.py — CSV Builder for eBay Lister v6
+==========================================
+Single responsibility: take processed item data and write two CSV files.
+
+Output 1 — eBay Upload CSV
+    Ready to upload directly to ebay.com/sh/reports/uploads
+    Columns: ACTION_COL, CustomLabel, Category, Title, Description,
+             Format, Duration, StartPrice, Quantity, Location, Country,
+             PostalCode, DispatchTimeMax, PicURL, ConditionID,
+             ShippingType, ShippingService-1:Option, ShippingService-1:Cost,
+             ShippingService-1:AdditionalCost, ShippingService-1:Priority,
+             ReturnsAcceptedOption, ReturnsWithinOption,
+             ShippingCostPaidByOption, RefundOption, C:* item specifics
+
+Output 2 — Swyft Pre-Listing CSV
+    Matches your C.P.W sheet column order exactly.
+    Columns: #, SKU, STATUS, ITEM TITLE, Seller Item ID, eBay Item #
+    eBay Item # is blank — filled in later by merge.py after upload.
+    STATUS is set to PENDING until listing is confirmed live.
+
+Public API
+----------
+    build_row(summary, detail, settings)  -> dict
+        Build a single eBay upload row dict from API data + settings.
+
+    save_ebay_csv(rows, settings)         -> str
+        Write the eBay upload CSV. Returns the file path.
+
+    save_swyft_csv(rows, settings)        -> str
+        Write the Swyft pre-listing CSV. Returns the file path.
+
+    save_both(rows, settings)             -> tuple[str, str]
+        Convenience wrapper: calls both save functions.
+        Returns (ebay_csv_path, swyft_csv_path).
+
+Dependencies
+------------
+    config.py    — all constants and column definitions
+    pricing.py   — calculate(supplier_price) -> dict
+    describe.py  — build_description(title, brand, specifics, condition) -> str
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import os
+import re
+from datetime import datetime
+from typing import Optional
+
+import config
+import pricing
+import describe
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  INTERNAL HELPERS
+# ═══════════════════════════════════════════════════════════════════
+
+_TITLE_FORBIDDEN = re.compile(r'[!@#$%^*()?<>{}\[\]\\|;]')
+
+
+def _strip_html(text: str) -> str:
+    """Remove HTML tags and decode common entities."""
+    if not text:
+        return ""
+    text = re.sub(r"<style[^>]*>.*?</style>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<script[^>]*>.*?</script>", " ", text, flags=re.DOTALL | re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"<[^>]*$", "", text, flags=re.DOTALL)
+    text = text.replace("<", "").replace(">", "")
+    for entity, char in [
+        ("&amp;", "&"), ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "),
+        ("&quot;", '"'), ("&#39;", "'"), ("&rsquo;", "'"), ("&lsquo;", "'"),
+        ("&rdquo;", '"'), ("&ldquo;", '"'), ("&ndash;", "–"),
+        ("&mdash;", "—"), ("&hellip;", "..."),
+    ]:
+        text = text.replace(entity, char)
+    text = re.sub(r"&[a-zA-Z]{2,8};", " ", text)
+    return re.sub(r" +", " ", text.replace("\n", " ").replace("\r", " ").replace("\t", " ")).strip()
+
+
+def _clean(val) -> str:
+    """Strip HTML, normalise whitespace, remove double-quotes."""
+    s = _strip_html(str(val)) if val is not None else ""
+    s = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ").replace('"', "'")
+    return re.sub(r" {2,}", " ", s).strip()
+
+
+def _rewrite_title(title: str) -> str:
+    """
+    Reformat title to: Part Name Year Make/Model, Driver/Passenger Side
+    Falls back gracefully if any component can't be extracted.
+    """
+    import re as _re
+
+    t = title.strip()
+
+    # Extract year range e.g. 2018-2020 or 2018 2020 or 2018
+    year_match = _re.search(r'((?:19|20)\d{2}[\s\-–]+(?:19|20)\d{2}|(?:19|20)\d{2})', t)
+    year = year_match.group(0).replace(' ', '-') if year_match else ''
+
+    # Normalise side — always Driver/Passenger, detect Pair first
+    side = ''
+    if _re.search(r'\bLH\b.*\bRH\b|\bRH\b.*\bLH\b|\bpair\b|\bset of 2\b|\bboth\b', t, _re.IGNORECASE):
+        side = 'Pair'
+    elif _re.search(r'\bdriver\b|\bLH\b|\bleft\b', t, _re.IGNORECASE):
+        side = 'Driver Side'
+    elif _re.search(r'\bpassenger\b|\bRH\b|\bright\b', t, _re.IGNORECASE):
+        side = 'Passenger Side'
+
+    # Strip year, side keywords, and noise words to isolate part + make/model
+    clean = t
+    if year_match:
+        clean = clean[:year_match.start()] + clean[year_match.end():]
+    noise = [
+        r'\bdriver\b', r'\bpassenger\b', r'\bLH\b', r'\bRH\b',
+        r'\bleft\b', r'\bright\b', r'\bpair\b', r'\bset of 2\b',
+        r'\bboth sides?\b', r'\bfor\b', r'\bfits?\b', r'\bnew\b',
+        r'\bbrand\b', r'\bOEM\b', r'\breplacement\b', r'\bprimed\b',
+        r'\bCAPA\b', r'\bcertified\b', r'\bdirect fit\b', r'\bready to paint\b',
+        r'\bassembly\b', r'\bunit\b', r'\bside\b', r'\bstyle\b',
+    ]
+    for n in noise:
+        clean = _re.sub(n, ' ', clean, flags=_re.IGNORECASE)
+    # Preserve hyphens in model names like F-150, CR-V before stripping
+    clean = _re.sub(r'(?<=[A-Z])-(?=\d)|(?<=\d)-(?=[A-Z])', '§', clean)
+    clean = _re.sub(r'[,–]+', ' ', clean)
+    clean = clean.replace('§', '-')
+    clean = _re.sub(r' {2,}', ' ', clean).strip()
+
+    # Build: "Part+Model Year, Side" or fallback
+    if year:
+        result = f"{clean} {year}"
+    else:
+        result = clean
+
+    if side:
+        candidate = f"{result}, {side}"
+        if len(candidate) <= 80:
+            return candidate
+        # Drop side if too long
+        if len(result) <= 80:
+            return result
+
+    return result[:80]
+
+
+def _clean_title(raw: str) -> str:
+    """Sanitise title: strip forbidden chars, reformat, cap at 80 chars."""
+    t = _clean(raw)
+    t = _TITLE_FORBIDDEN.sub(" ", t)
+    t = _rewrite_title(t)
+    return re.sub(r" {2,}", " ", t).strip()[:80]
+
+
+def _best_category(keyword: str) -> str:
+    """Return the best eBay Motors category ID for a keyword."""
+    kw = keyword.lower()
+    for fragment, cat_id in config.KEYWORD_CATEGORY_MAP.items():
+        if fragment in kw:
+            return cat_id
+    return config.FALLBACK_CATEGORY
+
+
+def _resolve_condition(detail: Optional[dict]) -> str:
+    """Map eBay condition string to a ConditionID value."""
+    if not detail:
+        return "1000"
+    raw = (detail.get("condition") or "New").lower()
+    if "used" in raw or "pre-owned" in raw:
+        return "3000"
+    if "parts" in raw or "not working" in raw:
+        return "7000"
+    if "seller refurb" in raw:
+        return "2500"
+    if "certified" in raw:
+        return "2000"
+    return "1000"
+
+
+def _condition_label(cond_id: str) -> str:
+    """Human-readable label for a ConditionID."""
+    return {
+        "1000": "New",
+        "1500": "New Other",
+        "2000": "Certified Refurbished",
+        "2500": "Seller Refurbished",
+        "3000": "Used",
+        "4000": "Very Good",
+        "5000": "Good",
+        "6000": "Acceptable",
+        "7000": "For Parts or Not Working",
+    }.get(cond_id, "New")
+
+
+def _extract_photos(summary: dict, detail: Optional[dict]) -> str:
+    """Build pipe-separated photo URL string (max 12 images)."""
+    seen:   set  = set()
+    photos: list = []
+
+    if detail:
+        urls = [detail.get("image", {}).get("imageUrl", "")]
+        urls += [img.get("imageUrl", "") for img in detail.get("additionalImages", [])]
+        for u in urls:
+            u = (u or "").strip()
+            if u and u not in seen:
+                seen.add(u)
+                photos.append(u)
+    elif summary.get("image"):
+        u = summary["image"].get("imageUrl", "")
+        if u:
+            photos.append(u)
+
+    return "|".join(p.replace(" ", "%20") for p in photos[:12])
+
+
+def _extract_specifics(detail: Optional[dict]) -> dict:
+    """
+    Extract item specifics from localizedAspects.
+    Returns dict with C: prefixed keys for eBay CSV columns,
+    and a clean dict (no prefix) for describe.py.
+    """
+    csv_specifics  = {}   # C:Name → value  (for eBay CSV columns)
+    desc_specifics = {}   # Name   → value  (for describe.py)
+
+    if not detail:
+        return csv_specifics, desc_specifics
+
+    # Specifics that belong to the source seller's logistics — never copy these
+    _SKIP_SPECIFICS = {
+        "anticipated ship out time",
+        "handling time",
+        "ship out time",
+        "shipping time",
+        "california prop 65 warning",
+        "prop 65 warning",
+        "proposition 65",
+    }
+
+    upc_written = False  # ensure only one UPC entry
+
+    for spec in detail.get("localizedAspects", []):
+        name  = spec.get("name", "").replace("*", "").strip()
+        value = _clean(spec.get("value", ""))
+        value = re.sub(r"<[^>]+>", "", value).strip()
+        value = re.sub(r"&[a-zA-Z]{2,8};", " ", value).strip()
+
+        if name.lower() in _SKIP_SPECIFICS:
+            continue
+
+        # UPC — always write "Does Not Apply" and only once
+        if name.upper() == "UPC":
+            if not upc_written:
+                csv_specifics["C:UPC"] = "Does Not Apply"
+                desc_specifics["UPC"]  = "Does Not Apply"
+                upc_written = True
+            continue
+
+        if name and value and "<" not in value and ">" not in value:
+            csv_specifics[f"C:{name}"] = value[:65]
+            desc_specifics[name]       = value[:65]
+
+    # If no UPC came from the source at all, still set it
+    if not upc_written:
+        csv_specifics["C:UPC"] = "Does Not Apply"
+        desc_specifics["UPC"]  = "Does Not Apply"
+
+    return csv_specifics, desc_specifics
+
+
+def _extract_brand(detail: Optional[dict], title: str) -> str:
+    """Try to extract the brand/make from item specifics or title."""
+    if detail:
+        for spec in detail.get("localizedAspects", []):
+            if spec.get("name", "").lower() in ("brand", "make", "manufacturer"):
+                return _clean(spec.get("value", ""))
+    # Fallback: first capitalised word in title that looks like a make
+    makes = [
+        "Honda", "Toyota", "Ford", "Chevrolet", "Chevy", "Dodge", "Nissan",
+        "Hyundai", "Kia", "Subaru", "Mazda", "BMW", "Mercedes", "Audi",
+        "Volkswagen", "VW", "Jeep", "Ram", "GMC", "Buick", "Cadillac",
+        "Lincoln", "Lexus", "Acura", "Infiniti", "Mitsubishi", "Volvo",
+        "Jaguar", "Land Rover", "Porsche", "Tesla", "Chrysler", "Pontiac",
+        "Saturn", "Oldsmobile", "Isuzu", "Scion", "Suzuki",
+    ]
+    for make in makes:
+        if make.lower() in title.lower():
+            return make
+    return ""
+
+
+def _qv(val) -> str:
+    """Quote a value for CSV output."""
+    s = _clean(str(val)) if val is not None else ""
+    return f'"{s}"'
+
+
+def _qv_html(val) -> str:
+    """Quote HTML content for CSV — preserves tags, collapses newlines."""
+    s = str(val) if val is not None else ""
+    s = s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    s = s.replace('"', '""')
+    return f'"{s}"'
+
+
+def _slug(keyword: str) -> str:
+    """Create a filename-safe slug from keyword."""
+    return re.sub(r"[^a-z0-9]+", "_", keyword.lower())[:25].strip("_")
+
+
+# ── Output folder paths (config-driven; LISTJET_OUTPUT_DIR overrides root) ──
+_HERE  = os.path.dirname(os.path.abspath(__file__))
+_ROOT  = os.getenv("LISTJET_OUTPUT_DIR") or os.path.join(_HERE, "..")
+DIR_UPLOADS = os.path.join(_ROOT, getattr(config, "DIR_UPLOADS_NAME",  "output/uploads"))
+DIR_SWYFT   = os.path.join(_ROOT, getattr(config, "DIR_TRACKING_NAME", "output/tracking"))
+
+def _ensure_dirs():
+    for d in (DIR_UPLOADS, DIR_SWYFT):
+        os.makedirs(d, exist_ok=True)
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  PUBLIC: BUILD ROW
+# ═══════════════════════════════════════════════════════════════════
+
+def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
+    """
+    Build a single eBay upload row dict from API data and run settings.
+
+    Parameters
+    ----------
+    summary  : Item summary dict from search.py
+    detail   : Full item detail dict from search.py (may be None)
+    settings : Settings dict from main.py (keyword, quantity, location, etc.)
+
+    Returns
+    -------
+    dict
+        Keys match eBay File Exchange column names.
+        Also includes:
+            _seller_item_id  — supplier's item ID (for dedupe + Swyft CSV)
+            _source_price    — original supplier price (float)
+            _listing_price   — your calculated listing price (float)
+    """
+    src = detail or summary
+
+    # ── Title ────────────────────────────────────────────────────────
+    title = _clean_title(src.get("title") or "")
+
+    # ── Seller Item ID (supplier's legacyItemId) ─────────────────────
+    seller_item_id = str(
+        summary.get("legacyItemId")
+        or (detail.get("legacyItemId") if detail else "")
+        or summary.get("itemId")
+        or (detail.get("itemId") if detail else "")
+        or ""
+    ).strip()
+
+    # ── Custom Label (our SKU) — always CPW-{legacyItemId} so merge.py works ──
+    # legacyItemId is the 12-digit seller item ID e.g. 233514110264
+    # Never use part number or short itemId here — it breaks merge.py and dedupe
+    legacy_id = str(summary.get("legacyItemId") or "").strip()
+    if not legacy_id:
+        legacy_id = str(detail.get("legacyItemId") or "") .strip() if detail else ""
+    if not legacy_id:
+        legacy_id = seller_item_id   # last resort fallback
+    custom_label = f"CPW-{legacy_id}"
+
+    # ── Category ─────────────────────────────────────────────────────
+    # Priority: keyword map first (verified leaf IDs confirmed by eBay),
+    # then source item's categoryId as fallback, then summary categoryId.
+    cat = _best_category(settings.get("keyword", ""))
+    if not cat and detail and detail.get("categoryId"):
+        cat = str(detail["categoryId"]).strip()
+    if not cat:
+        cat = str(summary.get("categoryId", "")).strip()
+
+    # ── Condition ────────────────────────────────────────────────────
+    cond_id    = _resolve_condition(detail)
+    if cond_id not in config.VALID_COND:
+        cond_id = "1000"
+    cond_label = _condition_label(cond_id)
+
+    # ── Photos ───────────────────────────────────────────────────────
+    pics = _extract_photos(summary, detail)
+
+    # ── Item specifics ───────────────────────────────────────────────
+    csv_specifics, desc_specifics = _extract_specifics(detail)
+
+    # ── Brand ────────────────────────────────────────────────────────
+    brand = _extract_brand(detail, title)
+
+    # ── Pricing via pricing.py ───────────────────────────────────────
+    source_price = 0.0
+    if detail and detail.get("price"):
+        source_price = float(detail["price"].get("value", 0))
+    elif summary.get("price"):
+        source_price = float(summary["price"].get("value", 0))
+
+    price_result = pricing.calculate(source_price) if source_price > 0 else None
+    if price_result and price_result["viable"]:
+        listing_price = price_result["listing_price"]
+    else:
+        # Fallback: 30% markup with $0.99 floor
+        listing_price = max(round(source_price * 1.30, 2), 0.99) if source_price else 9.99
+
+    # ── Description via describe.py ──────────────────────────────────
+    html_desc = describe.build_description(
+        title     = title,
+        brand     = brand,
+        specifics = desc_specifics,
+        condition = cond_label,
+    )
+
+    # ── Assemble row ─────────────────────────────────────────────────
+    row = {
+        config.ACTION_COL:   "Add",
+        "CustomLabel":        custom_label,
+        "Category":           cat,
+        "Title":              title,
+        "Description":        html_desc,
+        "Format":             "FixedPriceItem",
+        "Duration":           "GTC",
+        "StartPrice":         f"{listing_price:.2f}",
+        "Quantity":           str(settings.get("quantity", 1)),
+        "Location":           settings.get("location", ""),
+        "Country":            config.SELLER_COUNTRY,
+        "PostalCode":         settings.get("postal", ""),
+        "DispatchTimeMax":    str(settings.get("dispatch", 3)),
+        "PicURL":             pics,
+    }
+
+    # ConditionID — all Motors leaf cats require it
+    if cat not in config.NO_CONDITION_CATS:
+        row["ConditionID"] = cond_id
+
+    # Shipping & returns (inline mode)
+    row["ShippingType"]                     = config.FIXED_SHIPPING_TYPE
+    row["ShippingService-1:Option"]         = config.FIXED_SHIPPING_SERVICE
+    row["ShippingService-1:Cost"]           = config.FIXED_SHIPPING_COST
+    row["ShippingService-1:AdditionalCost"] = config.FIXED_SHIPPING_COST
+    row["ShippingService-1:Priority"]       = "1"
+    row["ReturnsAcceptedOption"]            = config.FIXED_RETURNS
+    row["ReturnsWithinOption"]              = config.FIXED_RETURNS_WITHIN
+    row["ShippingCostPaidByOption"]         = config.FIXED_RETURNS_PAID_BY
+    row["RefundOption"]                     = config.FIXED_REFUND_OPTION
+
+    # Item specifics (C: columns)
+    row.update(csv_specifics)
+
+    # ── Internal tracking fields (not written to CSV) ─────────────────
+    row["_seller_item_id"] = seller_item_id
+    row["_source_price"]   = source_price
+    row["_listing_price"]  = listing_price
+    row["_title"]          = title
+
+    return row
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  PUBLIC: SAVE EBAY UPLOAD CSV
+# ═══════════════════════════════════════════════════════════════════
+
+def save_ebay_csv(rows: list, settings: dict) -> str:
+    """
+    Write the eBay File Exchange upload CSV.
+
+    Format rules (confirmed working in v5):
+      - UTF-8 with BOM
+      - CRLF line endings
+      - Header row UNQUOTED
+      - All data cells quoted
+      - ConditionID placed after Title, before Description
+
+    Parameters
+    ----------
+    rows     : list of dicts from build_row()
+    settings : settings dict (used for filename slug)
+
+    Returns
+    -------
+    str : path to the written CSV file
+    """
+    if not rows:
+        print("[build] No rows to write — eBay CSV not created.")
+        return ""
+
+    ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
+    slug = _slug(settings.get("keyword", "items"))
+    _ensure_dirs()
+    path = os.path.join(DIR_UPLOADS, f"ebay_upload_{slug}_{ts}.csv")
+
+    # Build column list — private keys stripped
+    specific_cols = sorted({
+        k for row in rows
+        for k in row
+        if k.startswith("C:")
+    })
+
+    has_cond = any("ConditionID" in row for row in rows)
+    cond_col = ["ConditionID"] if has_cond else []
+
+    # Column order matches v5 confirmed working format
+    all_cols = (
+        config.BASE_COLS[:4]        # ACTION, CustomLabel, Category, Title
+        + cond_col                  # ConditionID (before Description)
+        + config.BASE_COLS[4:]      # Description, Format, Duration, StartPrice...
+        + config.INLINE_SHIP_COLS
+        + config.INLINE_RET_COLS
+        + specific_cols
+    )
+
+    BOM = b"\xef\xbb\xbf"
+    lines = []
+    # Header — unquoted (eBay requirement)
+    lines.append(BOM + (",".join(all_cols) + "\r\n").encode("utf-8"))
+
+    for row in rows:
+        parts = [
+            _qv_html(row.get(col, "")) if col == "Description" else _qv(row.get(col, ""))
+            for col in all_cols
+        ]
+        lines.append((",".join(parts) + "\r\n").encode("utf-8"))
+
+    with open(path, "wb") as f:
+        for line in lines:
+            f.write(line)
+
+    print(f"[build] eBay upload CSV → {path}  ({len(rows)} rows)")
+    _self_check_ebay(path, rows)
+    return path
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  PUBLIC: SAVE SWYFT PRE-LISTING CSV
+# ═══════════════════════════════════════════════════════════════════
+
+def save_swyft_csv(rows: list, settings: dict, start_row_num: int = 1) -> str:
+    """
+    Write the Swyft eBay Prices pre-listing CSV.
+
+    Columns match your C.P.W sheet exactly:
+        #  |  SKU  |  STATUS  |  ITEM TITLE  |  Seller Item ID  |  eBay Item #
+
+    eBay Item # is left blank — filled in later by merge.py
+    after eBay assigns item numbers on upload confirmation.
+
+    STATUS is set to PENDING (not ACTIVE — listing isn't live yet).
+
+    Parameters
+    ----------
+    rows           : list of dicts from build_row()
+    settings       : settings dict (used for filename slug)
+    start_row_num  : row number to start # column from (default 1)
+                     Set this to (current_swyft_row_count + 1) so new
+                     rows don't conflict with existing row numbers.
+
+    Returns
+    -------
+    str : path to the written CSV file
+    """
+    if not rows:
+        print("[build] No rows to write — tracking CSV not created.")
+        return ""
+
+    ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
+    slug = _slug(settings.get("keyword", "items"))
+    _ensure_dirs()
+    path = os.path.join(DIR_SWYFT, f"tracking_{slug}_{ts}.csv")
+
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, fieldnames=config.SWYFT_COLS)
+        writer.writeheader()
+
+        for i, row in enumerate(rows, start=start_row_num):
+            writer.writerow({
+                "#":              i,
+                "SKU":            row.get("CustomLabel", ""),
+                "STATUS":         "PENDING",
+                "ITEM TITLE":     row.get("_title", row.get("Title", "")),
+                "Seller Item ID": row.get("_seller_item_id", ""),
+                "eBay Item #":    "",   # blank until merge.py fills it in
+            })
+
+    print(f"[build] Tracking CSV -> {path}  ({len(rows)} rows)")
+    return path
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  PUBLIC: SAVE BOTH CSVs (convenience wrapper)
+# ═══════════════════════════════════════════════════════════════════
+
+def save_both(rows: list, settings: dict, start_row_num: int = 1) -> tuple:
+    """
+    Write both the eBay upload CSV and the Swyft pre-listing CSV.
+
+    Returns
+    -------
+    tuple[str, str]
+        (ebay_csv_path, swyft_csv_path)
+        Either path may be empty string if rows was empty.
+    """
+    ebay_path  = save_ebay_csv(rows, settings)
+    swyft_path = save_swyft_csv(rows, settings, start_row_num=start_row_num)
+    return ebay_path, swyft_path
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  INTERNAL: SELF-CHECK (mirrors v5 confirmed logic)
+# ═══════════════════════════════════════════════════════════════════
+
+def _self_check_ebay(path: str, rows: list):
+    """
+    Run post-write verification on the eBay upload CSV.
+    Prints PASS or lists specific errors found.
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+
+    # CRLF check
+    if b"\r\n" not in raw:
+        print("  [SELF-CHECK FAIL] CRLF line endings missing.")
+        return
+
+    text  = raw.decode("utf-8-sig")
+    vrows = list(csv.DictReader(io.StringIO(text)))
+    errors = []
+
+    for i, vrow in enumerate(vrows, 1):
+        # Shipping check
+        st = vrow.get("ShippingType", "").strip()
+        if st != "Flat":
+            errors.append(f"Row {i}: ShippingType='{st}' must be Flat → ErrorCode 37")
+
+        fmt = vrow.get("Format", "").strip()
+        if fmt != "FixedPriceItem":
+            errors.append(f"Row {i}: Format='{fmt}' must be FixedPriceItem")
+
+        # Category check
+        cat_val = vrow.get("Category", "").strip()
+        if not cat_val:
+            errors.append(f"Row {i}: Category is empty → ErrorCode 107")
+        elif cat_val in ("33644", "6030", "131090", "33637", "33561", "33557"):
+            errors.append(f"Row {i}: Category {cat_val} is a parent/root → ErrorCode 107")
+
+        # ConditionID check
+        cond_val = vrow.get("ConditionID", "").strip()
+        if not cond_val and cat_val not in config.NO_CONDITION_CATS and cat_val:
+            errors.append(f"Row {i}: ConditionID missing → ErrorCode 21916884")
+        if cond_val and cat_val in config.NO_CONDITION_CATS:
+            errors.append(f"Row {i}: ConditionID present for non-condition cat → Warning 21917121")
+
+        # Price check
+        price = vrow.get("StartPrice", "").strip()
+        try:
+            if float(price) < 0.99:
+                errors.append(f"Row {i}: StartPrice={price} is below eBay minimum $0.99")
+        except ValueError:
+            errors.append(f"Row {i}: StartPrice='{price}' is not a valid number")
+
+        # HTML in specifics check
+        for k, v in vrow.items():
+            if k.startswith("C:") and ("<" in str(v) or ">" in str(v)):
+                errors.append(f"Row {i}: item specific '{k}' contains HTML")
+
+    if errors:
+        print(f"\n  [SELF-CHECK] {len(errors)} issue(s) found:")
+        for e in errors:
+            print(f"    {e}")
+    else:
+        print(f"  [SELF-CHECK PASS] {len(vrows)} row(s) — no issues found.")
+        print(f"  No ErrorCode 107. No ErrorCode 37. No ErrorCode 21916884.")

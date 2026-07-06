@@ -1,0 +1,17 @@
+# Render.com blueprint — deploy the ListJet API free tier
+services:
+  - type: web
+    name: listjet-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-server.txt
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: EBAY_APP_ID
+        sync: false
+      - key: EBAY_CERT_ID
+        sync: false
+      - key: LISTJET_API_KEY
+        generateValue: true
+      - key: LISTJET_CORS
+        sync: false   # set to your Vercel domain, e.g. https://listjet.vercel.app

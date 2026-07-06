@@ -1,0 +1,366 @@
+"""
+main.py — ListJet Pipeline (v2, generic)
+=========================================
+Generate eBay bulk-upload CSVs from any supplier's eBay inventory.
+
+TWO MODES
+---------
+1. CLI (non-interactive) — for scripts and the ListJet web backend:
+
+   python main.py --keyword "phone case" --seller some_wholesaler \
+                  --max-items 50 --location "Miami,FL" --postal 33101 \
+                  --json
+
+2. Interactive — run with no arguments and answer prompts:
+
+   python main.py
+
+Config file (business settings, pricing, shipping) resolves from:
+   --config PATH  >  $LISTJET_CONFIG  >  ./config.json  >  ~/.listjet/config.json
+
+Credentials come ONLY from env vars: EBAY_APP_ID, EBAY_CERT_ID.
+See .env.example.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  ARGUMENTS  (parsed before config import so --config takes effect)
+# ─────────────────────────────────────────────────────────────────────
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="listjet",
+        description="Generate eBay bulk-upload CSVs from any supplier.",
+    )
+    p.add_argument("--config", help="Path to config.json")
+    p.add_argument("--keyword", help="Search keyword (enables non-interactive mode)")
+    p.add_argument("--seller", help="Override supplier eBay username for this run")
+    p.add_argument("--min-price", type=float, default=None)
+    p.add_argument("--max-price", type=float, default=None)
+    p.add_argument("--condition", choices=["ANY", "NEW", "USED"], default="ANY")
+    p.add_argument("--quantity", type=int, default=1, help="Units per listing")
+    p.add_argument("--max-items", type=int, default=50)
+    p.add_argument("--location", default=None, help='e.g. "Miami,FL"')
+    p.add_argument("--postal", default=None, help="5-digit ZIP")
+    p.add_argument("--dispatch", type=int, default=None,
+                   help="Handling days (default: config shipping.dispatch_days)")
+    p.add_argument("--output-dir", default=None,
+                   help="Override output directory for this run")
+    p.add_argument("--json", action="store_true",
+                   help="Emit machine-readable JSON summary on stdout "
+                        "(all progress goes to stderr)")
+    p.add_argument("--yes", action="store_true",
+                   help="Skip confirmation prompt in interactive mode")
+    return p.parse_args()
+
+
+ARGS = parse_args()
+if ARGS.config:
+    os.environ["LISTJET_CONFIG"] = ARGS.config
+if ARGS.output_dir:
+    os.environ["LISTJET_OUTPUT_DIR"] = ARGS.output_dir
+
+# Import AFTER env is set so config picks up the right file
+import config            # noqa: E402
+import search            # noqa: E402
+import dedupe            # noqa: E402
+import build             # noqa: E402
+import diagnose          # noqa: E402
+
+JSON_MODE = ARGS.json
+
+
+def log(msg: str = "") -> None:
+    """In --json mode, human output goes to stderr; stdout stays clean JSON."""
+    print(msg, file=sys.stderr if JSON_MODE else sys.stdout)
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  SETTINGS — non-interactive (CLI) path
+# ─────────────────────────────────────────────────────────────────────
+
+def settings_from_args() -> dict:
+    errors = []
+    if not ARGS.keyword:
+        errors.append("--keyword is required in non-interactive mode")
+    seller = ARGS.seller or config.SOURCE_SELLER
+    if not seller:
+        errors.append("supplier missing: pass --seller or set supplier.seller_id in config.json")
+    location = ARGS.location or ""
+    if not re.fullmatch(r"[^,]+,\s*[A-Za-z]{2}", location or ""):
+        errors.append('--location must be "City,ST" (e.g. "Miami,FL")')
+    postal = ARGS.postal or ""
+    if not re.fullmatch(r"\d{5}", postal or ""):
+        errors.append("--postal must be a 5-digit ZIP")
+
+    if errors:
+        if JSON_MODE:
+            print(json.dumps({"status": "error", "errors": errors}))
+        else:
+            for e in errors:
+                log(f"  ERROR: {e}")
+        sys.exit(2)
+
+    if ARGS.seller:
+        # Per-run supplier override
+        config.SOURCE_SELLER = ARGS.seller
+
+    min_p, max_p = ARGS.min_price, ARGS.max_price
+    if min_p and max_p and min_p > max_p:
+        min_p, max_p = max_p, min_p
+
+    return {
+        "keyword":   ARGS.keyword.strip(),
+        "min_price": min_p,
+        "max_price": max_p,
+        "condition": None if ARGS.condition == "ANY" else ARGS.condition,
+        "quantity":  max(1, ARGS.quantity),
+        "max_items": max(1, ARGS.max_items),
+        "location":  location.strip(),
+        "postal":    postal.strip(),
+        "dispatch":  ARGS.dispatch if ARGS.dispatch is not None
+                     else int(config.FIXED_DISPATCH_DAYS),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  SETTINGS — interactive path (v1 behaviour, genericized text)
+# ─────────────────────────────────────────────────────────────────────
+
+def _ask_float(prompt: str):
+    while True:
+        r = input(prompt).strip()
+        if not r:
+            return None
+        try:
+            return max(0.0, float(r))
+        except ValueError:
+            print("  Enter a number e.g. 9.99")
+
+
+def _ask_int(prompt: str, default: int, lo: int = 0, hi: int = 9999) -> int:
+    while True:
+        r = input(f"  {prompt} [{default}]: ").strip()
+        if not r:
+            return default
+        try:
+            v = int(r)
+            if lo <= v <= hi:
+                return v
+            print(f"  Enter a number between {lo} and {hi}.")
+        except ValueError:
+            print("  Enter a whole number.")
+
+
+def settings_interactive() -> dict:
+    print("\n" + "=" * 62)
+    print(f"   ListJet — {config.STORE_NAME}")
+    print("=" * 62)
+
+    seller = config.SOURCE_SELLER
+    if not seller:
+        seller = input("  Supplier eBay username: ").strip()
+        if not seller:
+            print("  No supplier set. Exiting.")
+            sys.exit(0)
+        config.SOURCE_SELLER = seller
+    else:
+        print(f"  Supplier : {seller}   (from {config.CFG.get('_config_path')})")
+
+    print(f"""
+  Shipping : {config.FIXED_SHIPPING_TYPE} / {config.FIXED_SHIPPING_SERVICE} / ${config.FIXED_SHIPPING_COST}
+  Returns  : {config.FIXED_RETURNS_WITHIN.replace('_', ' ')}, {config.FIXED_RETURNS_PAID_BY} pays, {config.FIXED_REFUND_OPTION}
+  (edit config.json to change these)
+""")
+
+    print("-- KEYWORD -------------------------------------------------")
+    keyword = input("  Search keyword: ").strip()
+    if not keyword:
+        print("  No keyword entered. Exiting.")
+        sys.exit(0)
+
+    print("\n-- PRICE FILTER --------------------------------------------")
+    min_price = _ask_float("  Min price  (Enter = no limit): $")
+    max_price = _ask_float("  Max price  (Enter = no limit): $")
+    if min_price and max_price and min_price > max_price:
+        min_price, max_price = max_price, min_price
+
+    print("\n-- CONDITION -----------------------------------------------")
+    print("  1. Any   2. New only   3. Used only")
+    condition = {"2": "NEW", "3": "USED"}.get(
+        input("  Choose (1/2/3, default 1): ").strip(), None
+    )
+
+    print("\n-- QUANTITY ------------------------------------------------")
+    quantity  = _ask_int("Units per listing",    default=1,  lo=1, hi=999)
+    max_items = _ask_int("Max listings to find", default=50, lo=1, hi=5000)
+
+    print("\n-- LOCATION ------------------------------------------------")
+    while True:
+        location = input("  Item location (City,ST): ").strip()
+        parts = location.split(",")
+        if len(parts) == 2 and len(parts[1].strip()) == 2:
+            break
+        print("  Use format City,ST with a 2-letter state code.")
+    while True:
+        postal = input("  ZIP code (5 digits): ").strip()
+        if re.fullmatch(r"\d{5}", postal):
+            break
+        print("  Enter a 5-digit ZIP code.")
+
+    print("\n-- HANDLING TIME -------------------------------------------")
+    dispatch = _ask_int("Days to dispatch after payment",
+                        default=int(config.FIXED_DISPATCH_DAYS), lo=0, hi=30)
+
+    settings = {
+        "keyword": keyword, "min_price": min_price, "max_price": max_price,
+        "condition": condition, "quantity": quantity, "max_items": max_items,
+        "location": location, "postal": postal, "dispatch": dispatch,
+    }
+
+    mn = f"${min_price:.2f}" if min_price else "Any"
+    mx = f"${max_price:.2f}" if max_price else "Any"
+    print("\n" + "=" * 62)
+    print(f"  Supplier  : {config.SOURCE_SELLER}")
+    print(f"  Keyword   : {keyword}")
+    print(f"  Price     : {mn} to {mx}   Condition: {condition or 'Any'}")
+    print(f"  Quantity  : {quantity}   Max listings: {max_items}")
+    print(f"  Location  : {location}   ZIP: {postal}")
+    print("=" * 62)
+
+    if not ARGS.yes and input("\n  Start? (y/n, default y): ").strip().lower() == "n":
+        print("  Cancelled.")
+        sys.exit(0)
+    return settings
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  PIPELINE  (unchanged logic from v1 — proven code)
+# ─────────────────────────────────────────────────────────────────────
+
+def search_and_filter(settings: dict) -> list:
+    summaries = search.search_items(settings)
+    if not summaries:
+        return []
+    dedupe.load()
+    new_summaries, skipped = [], 0
+    excl = getattr(config, "EXCLUDE_TITLE_KEYWORDS", [])
+    for summary in summaries:
+        seller_id = str(summary.get("legacyItemId") or summary.get("itemId") or "").strip()
+        title_l   = (summary.get("title") or "").lower()
+        if excl and any(x in title_l for x in excl):
+            skipped += 1
+            continue
+        if dedupe.is_seen(seller_id):
+            skipped += 1
+            continue
+        new_summaries.append(summary)
+    if skipped:
+        log(f"[main] {skipped} item(s) skipped (seen or excluded).")
+    log(f"[main] {len(new_summaries)} new item(s) to process.\n")
+    return new_summaries
+
+
+def fetch_and_build(summaries: list, settings: dict) -> list:
+    log(f"[main] Fetching details for {len(summaries)} item(s)...")
+    rows, skipped = [], 0
+    for idx, summary in enumerate(summaries, 1):
+        seller_id = str(summary.get("legacyItemId") or summary.get("itemId") or "").strip()
+        title_preview = (summary.get("title") or "")[:42]
+        detail = search.fetch_detail(seller_id)
+        if not detail or not detail.get("categoryId"):
+            log(f"  {idx:<4} {title_preview:<44} [SKIP] no detail/categoryId")
+            skipped += 1
+            continue
+        row = build.build_row(summary, detail, settings)
+        rows.append(row)
+        log(f"  {idx:<4} {title_preview:<44} "
+            f"${row.get('_source_price', 0):>8.2f} -> ${row.get('_listing_price', 0):>8.2f}")
+        dedupe.mark_seen(seller_id, meta={
+            "sku": row.get("CustomLabel", ""),
+            "title": row.get("_title", ""),
+            "our_price": row.get("_listing_price", 0.0),
+        })
+        time.sleep(0.3)
+    if skipped:
+        log(f"  [INFO] {skipped} item(s) skipped.")
+    log(f"  {len(rows)} row(s) built.\n")
+    return rows
+
+
+def main() -> None:
+    non_interactive = bool(ARGS.keyword)
+    try:
+        settings = settings_from_args() if non_interactive else settings_interactive()
+
+        new_summaries = search_and_filter(settings)
+        if not new_summaries:
+            dedupe.update_stats()
+            if JSON_MODE:
+                print(json.dumps({"status": "empty",
+                                  "message": "No new items found (all seen or no results)."}))
+            else:
+                log("\n[main] No new items found.\n")
+            sys.exit(0)
+
+        rows = fetch_and_build(new_summaries, settings)
+        if not rows:
+            dedupe.update_stats()
+            if JSON_MODE:
+                print(json.dumps({"status": "empty",
+                                  "message": "No rows built."}))
+            else:
+                log("\n[main] No rows built.\n")
+            sys.exit(0)
+
+        ebay_path, tracking_path = build.save_both(rows, settings)
+        if ebay_path:
+            log(f"\n[main] Running diagnostic on {ebay_path}...")
+            # In JSON mode, capture diagnostics quietly
+            diagnose.diagnose_csv(ebay_path)
+        dedupe.update_stats()
+
+        if JSON_MODE:
+            print(json.dumps({
+                "status": "success",
+                "rows": len(rows),
+                "ebay_csv": ebay_path,
+                "tracking_csv": tracking_path,
+                "total_value": round(sum(r.get("_listing_price", 0) for r in rows), 2),
+                "keyword": settings["keyword"],
+                "supplier": config.SOURCE_SELLER,
+            }))
+        else:
+            log(f"""
+{'='*62}
+  {len(rows)} listing(s) ready.
+{'='*62}
+  eBay upload CSV -> {ebay_path}
+  Tracking CSV    -> {tracking_path}
+
+  UPLOAD: ebay.com/sh/reports/uploads  ->  upload the eBay CSV
+  SYNC  : python merge.py <ebay_result.csv> {tracking_path}
+{'='*62}
+""")
+
+    except KeyboardInterrupt:
+        log("\n\n  Interrupted.\n")
+        sys.exit(130)
+    except Exception as exc:  # surfaced legibly for the web backend
+        if JSON_MODE:
+            print(json.dumps({"status": "error", "errors": [str(exc)]}))
+            sys.exit(1)
+        raise
+
+
+if __name__ == "__main__":
+    main()

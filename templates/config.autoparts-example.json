@@ -1,0 +1,89 @@
+{
+  "_comment": "Example: auto-parts dropshipping setup (eBay Motors). This reproduces the original v1 tool behaviour exactly — same pricing formula, same categories, same shipping. Copy to config.json and set your own supplier.",
+
+  "store": {
+    "name": "My Auto Parts Store",
+    "marketplace": "EBAY_US",
+    "country": "US",
+    "currency": "USD",
+    "site_id": "eBayMotors"
+  },
+
+  "supplier": {
+    "seller_id": "PUT_YOUR_PARTS_SUPPLIER_HERE",
+    "notes": "Auto parts wholesaler on eBay"
+  },
+
+  "search": {
+    "default_max_items": 50,
+    "default_condition": null,
+    "exclude_title_keywords": []
+  },
+
+  "pricing": {
+    "_formula": "list = (source*1.10 + 0.30) / (1 - 0.10 - 0.1263 - 0.20 - 0.15)",
+    "source_buffer": 1.10,
+    "price_offset": 0.30,
+    "ad_rate": 0.10,
+    "marketplace_fee": 0.1263,
+    "other_deduction": 0.20,
+    "target_profit": 0.15,
+    "round_to": 0.01
+  },
+
+  "shipping": {
+    "type": "Flat",
+    "service": "FedExHomeDelivery",
+    "cost": "0.00",
+    "dispatch_days": "3"
+  },
+
+  "returns": {
+    "accepted": "ReturnsAccepted",
+    "within": "Days_30",
+    "paid_by": "Seller",
+    "refund_option": "MoneyBack"
+  },
+
+  "categories": {
+    "keyword_map": {
+      "bumper cover": "262146",
+      "front bumper cover": "262146",
+      "rear bumper cover": "262146",
+      "bumper": "262146",
+      "bumper grille": "262146",
+      "bumper insert": "262146",
+      "valance": "33640",
+      "valance panel": "33640",
+      "front valance": "33640",
+      "rear valance": "33640",
+      "lower valance": "33640",
+      "fender": "33644",
+      "fender set": "33644",
+      "fender pair": "33644",
+      "front fender": "33644",
+      "rear fender": "33644",
+      "left fender": "33644",
+      "right fender": "33644",
+      "splash shield": "50455",
+      "engine splash shield": "50455",
+      "splash guard": "50455",
+      "mud flap": "50455",
+      "mud guard": "50455",
+      "underbody shield": "50455"
+    },
+    "fallback_category": ""
+  },
+
+  "output": {
+    "dir_uploads": "output/uploads",
+    "dir_tracking": "output/tracking"
+  },
+
+  "google_sheets": {
+    "enabled": false,
+    "sheet_id": "",
+    "tab": "",
+    "service_account_file": ""
+  }
+}
