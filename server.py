@@ -33,7 +33,18 @@ from pydantic import BaseModel, Field
 load_dotenv()
 HERE = Path(__file__).parent
 CORE = HERE / "core"
-API_KEY = os.getenv("LISTJET_API_KEY", "")          # empty = no auth (dev only)
+API_KEY = os.getenv("LISTJET_API_KEY", "")
+# Auth is required by default. Set LISTJET_ALLOW_NO_AUTH=1 to explicitly
+# run without an API key (local dev only) — an unset/empty LISTJET_API_KEY
+# no longer silently disables auth.
+ALLOW_NO_AUTH = os.getenv("LISTJET_ALLOW_NO_AUTH", "").strip().lower() in ("1", "true", "yes")
+if not API_KEY and not ALLOW_NO_AUTH:
+    print(
+        "[server] WARNING: LISTJET_API_KEY is not set — /generate will reject "
+        "all requests with 503 until it's configured. Set LISTJET_API_KEY, or "
+        "set LISTJET_ALLOW_NO_AUTH=1 to explicitly run without auth (dev only).",
+        file=sys.stderr,
+    )
 MAX_ITEMS_CAP = int(os.getenv("LISTJET_MAX_ITEMS", "100"))
 TIMEOUT_S = int(os.getenv("LISTJET_TIMEOUT", "300"))
 
@@ -71,6 +82,8 @@ def health():
 
 @app.post("/generate")
 def generate(req: GenerateRequest, x_api_key: str = Header(default="")):
+    if not API_KEY and not ALLOW_NO_AUTH:
+        raise HTTPException(503, "Server auth not configured (LISTJET_API_KEY missing)")
     if API_KEY and x_api_key != API_KEY:
         raise HTTPException(401, "Invalid API key")
 
