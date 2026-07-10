@@ -75,6 +75,7 @@ import search            # noqa: E402
 import dedupe            # noqa: E402
 import build             # noqa: E402
 import diagnose          # noqa: E402
+from auth import EbayQuotaExhaustedError  # noqa: E402
 
 JSON_MODE = ARGS.json
 
@@ -355,6 +356,11 @@ def main() -> None:
     except KeyboardInterrupt:
         log("\n\n  Interrupted.\n")
         sys.exit(130)
+    except EbayQuotaExhaustedError as exc:
+        if JSON_MODE:
+            print(json.dumps({"status": "quota_exhausted", "errors": [str(exc)]}))
+            sys.exit(1)
+        raise
     except Exception as exc:  # surfaced legibly for the web backend
         if JSON_MODE:
             print(json.dumps({"status": "error", "errors": [str(exc)]}))

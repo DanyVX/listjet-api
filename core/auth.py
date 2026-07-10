@@ -1,36 +1,50 @@
 """
-auth.py — eBay OAuth Token Manager
-====================================
-Single responsibility: return a valid eBay Bearer token.
+auth.py — eBay OAuth Token Manager (multi-keyset)
+====================================================
+Single responsibility: return a valid eBay Bearer token, transparently
+spreading calls across every configured keyset so the daily quota is
+N keysets × per-app limit instead of just one app's limit.
 
 Public API
 ----------
     get_token() -> str
-        Returns a cached token if still valid, fetches a new one otherwise.
-        Raises SystemExit on authentication failure so the caller never
-        receives an empty or invalid token silently.
+        Picks the least-used keyset still under its daily cap, returns a
+        cached token for it (fetching a fresh one if needed), and records
+        one more call against that keyset. Raises EbayQuotaExhaustedError
+        if every configured keyset has hit its daily limit.
+
+Why usage is tracked in a file, not just memory
+------------------------------------------------
+server.py runs each /generate request as a brand-new `python main.py`
+subprocess (see server.py). An in-memory counter would reset on every
+single request and could never coordinate keyset usage *across* requests
+— every request would just re-pick keyset 0. Counts are persisted to
+config.EBAY_USAGE_FILE (a small JSON file) and updated under a file lock
+so concurrent subprocesses don't race and double-count a call.
 
 Internal flow
 -------------
-    1. If EBAY_DIRECT_TOKEN is set in config.py, return it immediately.
-       (No OAuth call needed — the hardcoded token is used as-is.)
-    2. Otherwise, check the in-memory cache (_cache dict).
-       If the cached token is still valid (with a 120-second safety margin),
-       return it without making a network call.
-    3. If expired or missing, call the eBay OAuth /identity/v1/oauth2/token
-       endpoint using Client Credentials grant with EBAY_APP_ID + EBAY_CERT_ID.
-    4. Store the new token and its expiry time in _cache.
-    5. Return the new token.
+    1. If EBAY_DIRECT_TOKEN is set, return it immediately (no rotation —
+       a hardcoded token implies a single manually-managed app).
+    2. Otherwise, under a file lock: read today's usage counts, pick the
+       keyset with the lowest count that's still under
+       config.EBAY_DAILY_CALL_LIMIT, increment its count, write it back.
+    3. Return a cached token for that keyset (a 2-hour eBay OAuth token),
+       fetching a new one via Client Credentials grant if expired/missing.
 
 Dependencies
 ------------
-    config.py   — EBAY_APP_ID, EBAY_CERT_ID, EBAY_DIRECT_TOKEN, OAUTH_URL
+    config.py   — EBAY_KEYSETS, EBAY_DAILY_CALL_LIMIT, EBAY_USAGE_FILE,
+                   EBAY_DIRECT_TOKEN, OAUTH_URL
     requests    — HTTP client (pip install requests)
 """
 
 import base64
+import json
 import sys
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -38,13 +52,26 @@ from urllib3.util.retry import Retry
 
 import config
 
+try:
+    import fcntl
+    _HAVE_FLOCK = True
+except ImportError:
+    # Windows has no fcntl. Local dev on Windows loses cross-process
+    # locking (fine — Render/production is Linux); rotation still works
+    # within a single process.
+    _HAVE_FLOCK = False
+
+
+class EbayQuotaExhaustedError(RuntimeError):
+    """Every configured eBay keyset has hit its daily call limit."""
+
 
 # ── In-memory token cache ────────────────────────────────────────────────────
-# Shared across all calls within a single process run.
-# Keys:
-#   "token"  — the Bearer token string (str)
-#   "expiry" — Unix timestamp when the token expires (float)
-_cache: dict = {"token": None, "expiry": 0.0}
+# Keyed by keyset index. Shared across all calls within a single process run.
+_token_cache: dict[int, dict] = {}
+
+_USAGE_FILE = Path(config.EBAY_USAGE_FILE)
+_LOCK_FILE = _USAGE_FILE.with_suffix(".lock")
 
 
 # ── Retry-enabled HTTP session ────────────────────────────────────────────────
@@ -64,56 +91,88 @@ def _make_session() -> requests.Session:
 _session: requests.Session = _make_session()
 
 
-# ── Public API ────────────────────────────────────────────────────────────────
-def get_token() -> str:
+# ── Usage tracking (shared across subprocesses via a JSON file) ─────────────
+def _today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _read_usage() -> dict:
+    if not _USAGE_FILE.exists():
+        return {"date": _today(), "counts": {}}
+    try:
+        data = json.loads(_USAGE_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {"date": _today(), "counts": {}}
+    if data.get("date") != _today():
+        # New day — every keyset's quota has reset.
+        return {"date": _today(), "counts": {}}
+    return data
+
+
+def _write_usage(data: dict) -> None:
+    _USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _USAGE_FILE.write_text(json.dumps(data))
+
+
+def _select_and_record_keyset() -> int:
     """
-    Return a valid eBay Bearer token.
-
-    If EBAY_DIRECT_TOKEN is set in config.py, it is returned immediately
-    without any network call or expiry check.
-
-    Otherwise, the cached token is returned if still valid.
-    A new token is fetched when the cache is empty or within 120 seconds
-    of expiring.
-
-    Returns
-    -------
-    str
-        A valid eBay access token, ready to use in an
-        Authorization: Bearer <token> header.
-
-    Raises
-    ------
-    SystemExit
-        If credentials are missing or the OAuth call fails.
+    Pick the least-used keyset still under the daily cap, record one more
+    call against it, and return its index. File-locked so two subprocesses
+    running at the same time don't both grab the same "least used" slot.
     """
-    # ── Fast path: hardcoded token takes priority ────────────────────────────
-    if config.EBAY_DIRECT_TOKEN:
-        return config.EBAY_DIRECT_TOKEN
+    n = len(config.EBAY_KEYSETS)
 
-    # ── Check cache ──────────────────────────────────────────────────────────
+    _LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lockf = open(_LOCK_FILE, "w")
+    try:
+        if _HAVE_FLOCK:
+            fcntl.flock(lockf, fcntl.LOCK_EX)
+        try:
+            data = _read_usage()
+            counts = data["counts"]
+            order = sorted(range(n), key=lambda i: counts.get(str(i), 0))
+            for idx in order:
+                if counts.get(str(idx), 0) < config.EBAY_DAILY_CALL_LIMIT:
+                    counts[str(idx)] = counts.get(str(idx), 0) + 1
+                    data["counts"] = counts
+                    _write_usage(data)
+                    return idx
+            raise EbayQuotaExhaustedError(
+                f"All {n} eBay keyset(s) have reached the daily limit of "
+                f"{config.EBAY_DAILY_CALL_LIMIT} calls. Quota resets at "
+                "midnight UTC."
+            )
+        finally:
+            if _HAVE_FLOCK:
+                fcntl.flock(lockf, fcntl.LOCK_UN)
+    finally:
+        lockf.close()
+
+
+def usage_snapshot() -> dict:
+    """Return today's per-keyset call counts, for a /health-style endpoint."""
+    data = _read_usage()
+    n = len(config.EBAY_KEYSETS)
+    return {
+        "date": data["date"],
+        "limit_per_keyset": config.EBAY_DAILY_CALL_LIMIT,
+        "keysets": [
+            {"index": i, "calls_today": data["counts"].get(str(i), 0)}
+            for i in range(n)
+        ],
+    }
+
+
+# ── Token fetch/cache (per keyset) ───────────────────────────────────────────
+def _fetch_token(idx: int) -> str:
     now = time.time()
-    if _cache["token"] and now < _cache["expiry"] - 120:
-        return _cache["token"]
+    cached = _token_cache.get(idx)
+    if cached and now < cached["expiry"] - 120:
+        return cached["token"]
 
-    # ── Validate credentials before hitting the network ──────────────────────
-    if not config.EBAY_APP_ID or config.EBAY_APP_ID == "YOUR_APP_ID_HERE":
-        print(
-            "\n[auth] ERROR: EBAY_APP_ID is not set in config.py.\n"
-            "  Either set EBAY_DIRECT_TOKEN or fill in EBAY_APP_ID + EBAY_CERT_ID."
-        )
-        sys.exit(1)
-
-    if not config.EBAY_CERT_ID or config.EBAY_CERT_ID == "YOUR_CERT_ID_HERE":
-        print(
-            "\n[auth] ERROR: EBAY_CERT_ID is not set in config.py.\n"
-            "  Either set EBAY_DIRECT_TOKEN or fill in EBAY_APP_ID + EBAY_CERT_ID."
-        )
-        sys.exit(1)
-
-    # ── Fetch new token from eBay OAuth endpoint ─────────────────────────────
+    keyset = config.EBAY_KEYSETS[idx]
     credentials = base64.b64encode(
-        f"{config.EBAY_APP_ID}:{config.EBAY_CERT_ID}".encode()
+        f"{keyset['app_id']}:{keyset['cert_id']}".encode()
     ).decode()
 
     try:
@@ -130,13 +189,13 @@ def get_token() -> str:
             timeout=15,
         )
     except requests.exceptions.RequestException as exc:
-        print(f"\n[auth] ERROR: Network error calling eBay OAuth: {exc}")
+        print(f"\n[auth] ERROR: Network error calling eBay OAuth (keyset {idx}): {exc}")
         sys.exit(1)
 
     if response.status_code != 200:
         print(
-            f"\n[auth] ERROR: eBay OAuth returned HTTP {response.status_code}.\n"
-            f"  Response: {response.text[:400]}"
+            f"\n[auth] ERROR: eBay OAuth returned HTTP {response.status_code} "
+            f"(keyset {idx}).\n  Response: {response.text[:400]}"
         )
         sys.exit(1)
 
@@ -144,26 +203,59 @@ def get_token() -> str:
 
     if "access_token" not in data:
         print(
-            f"\n[auth] ERROR: eBay OAuth response missing 'access_token'.\n"
-            f"  Response: {data}"
+            f"\n[auth] ERROR: eBay OAuth response missing 'access_token' "
+            f"(keyset {idx}).\n  Response: {data}"
         )
         sys.exit(1)
 
-    # ── Store in cache ────────────────────────────────────────────────────────
-    _cache["token"] = data["access_token"]
-    _cache["expiry"] = now + int(data.get("expires_in", 7200))
+    _token_cache[idx] = {
+        "token": data["access_token"],
+        "expiry": now + int(data.get("expires_in", 7200)),
+    }
 
     expires_in_min = int(data.get("expires_in", 0)) // 60
-    print(f"[auth] New token fetched. Expires in ~{expires_in_min} minutes.")
+    print(f"[auth] New token fetched for keyset {idx}. Expires in ~{expires_in_min} minutes.")
 
-    return _cache["token"]
+    return _token_cache[idx]["token"]
+
+
+# ── Public API ────────────────────────────────────────────────────────────────
+def get_token() -> str:
+    """
+    Return a valid eBay Bearer token, rotated across configured keysets.
+
+    Returns
+    -------
+    str
+        A valid eBay access token, ready to use in an
+        Authorization: Bearer <token> header.
+
+    Raises
+    ------
+    SystemExit
+        If credentials are missing or an OAuth call fails.
+    EbayQuotaExhaustedError
+        If every configured keyset has hit its daily call limit.
+    """
+    if config.EBAY_DIRECT_TOKEN:
+        return config.EBAY_DIRECT_TOKEN
+
+    if not config.EBAY_KEYSETS:
+        print(
+            "\n[auth] ERROR: No eBay keysets configured.\n"
+            "  Set EBAY_APP_ID_1/EBAY_CERT_ID_1 (or EBAY_APP_ID/EBAY_CERT_ID) "
+            "— see .env.example."
+        )
+        sys.exit(1)
+
+    idx = _select_and_record_keyset()
+    return _fetch_token(idx)
 
 
 def clear_cache() -> None:
     """
-    Invalidate the cached token.
+    Invalidate all cached tokens.
 
-    Useful in tests or when you want to force a fresh OAuth call.
+    Useful in tests or when you want to force fresh OAuth calls.
     """
-    _cache["token"] = None
-    _cache["expiry"] = 0.0
+    _token_cache.clear()

@@ -15,6 +15,10 @@ swyft/
 seen_items.csv
 listed_items.csv
 
+# eBay keyset call-usage tracking (runtime state, not source)
+core/.ebay_usage.json
+core/.ebay_usage.lock
+
 # Original files with embedded credentials — never ship
 core/config_v1_ORIGINAL_DO_NOT_SHIP.py
 core/main_v1_ORIGINAL.py

@@ -11,7 +11,9 @@ Run locally:
 
 Deploy (Render/Railway free tier):
     Start command:  uvicorn server:app --host 0.0.0.0 --port $PORT
-    Env vars:       EBAY_APP_ID, EBAY_CERT_ID
+    Env vars:       EBAY_APP_ID_1/EBAY_CERT_ID_1, _2, _3, ... (one pair per
+                    approved keyset — see .env.example), or the single
+                    EBAY_APP_ID/EBAY_CERT_ID pair for one keyset
                     LISTJET_API_KEY   (any random string; the web app
                                        must send it as X-API-Key)
 """
@@ -75,9 +77,15 @@ class GenerateRequest(BaseModel):
     site_id: str | None = Field(default=None, pattern="^(US|eBayMotors)$")
 
 
+def _has_ebay_creds() -> bool:
+    if os.getenv("EBAY_APP_ID_1") and os.getenv("EBAY_CERT_ID_1"):
+        return True
+    return bool(os.getenv("EBAY_APP_ID")) and bool(os.getenv("EBAY_CERT_ID"))
+
+
 @app.get("/health")
 def health():
-    return {"ok": True, "creds": bool(os.getenv("EBAY_APP_ID"))}
+    return {"ok": True, "creds": _has_ebay_creds()}
 
 
 @app.post("/generate")
@@ -87,7 +95,7 @@ def generate(req: GenerateRequest, x_api_key: str = Header(default="")):
     if API_KEY and x_api_key != API_KEY:
         raise HTTPException(401, "Invalid API key")
 
-    if not os.getenv("EBAY_APP_ID") or not os.getenv("EBAY_CERT_ID"):
+    if not _has_ebay_creds():
         raise HTTPException(500, "Server missing eBay credentials")
 
     run_id = uuid.uuid4().hex[:12]
@@ -140,6 +148,8 @@ def generate(req: GenerateRequest, x_api_key: str = Header(default="")):
         detail = (proc.stderr or proc.stdout or "")[-800:]
         raise HTTPException(500, f"Pipeline error: {detail}")
 
+    if result.get("status") == "quota_exhausted":
+        raise HTTPException(429, "; ".join(result.get("errors", ["eBay daily call limit reached"])))
     if result.get("status") == "error":
         raise HTTPException(422, "; ".join(result.get("errors", ["unknown"])))
     if result.get("status") == "empty":

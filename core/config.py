@@ -18,6 +18,7 @@ To point at a different config file:
 
 import os
 import sys
+from pathlib import Path
 
 import user_config
 
@@ -42,10 +43,49 @@ EBAY_CERT_ID      = os.getenv("EBAY_CERT_ID", "")
 # auto-refreshes via OAuth client-credentials — no 2-hour manual chore.
 EBAY_DIRECT_TOKEN = os.getenv("EBAY_DIRECT_TOKEN", "")
 
-if not (EBAY_APP_ID and EBAY_CERT_ID) and not EBAY_DIRECT_TOKEN:
+# ── Multiple keysets (one eBay app = one daily Browse API call quota) ──
+# Set EBAY_APP_ID_1/EBAY_CERT_ID_1, EBAY_APP_ID_2/EBAY_CERT_ID_2, ... to
+# pool several approved keysets so the daily call budget is N × per-app
+# limit instead of just one app's limit. Numbering starts at 1 and reads
+# until a gap is hit — any number of keysets works, not just 6.
+#
+# Falls back to the single unnumbered EBAY_APP_ID/EBAY_CERT_ID above if no
+# numbered vars are set, so existing single-keyset deployments keep working
+# unmodified.
+def _load_keysets() -> list[dict]:
+    keysets = []
+    i = 1
+    while True:
+        app_id = os.getenv(f"EBAY_APP_ID_{i}", "")
+        cert_id = os.getenv(f"EBAY_CERT_ID_{i}", "")
+        if not (app_id and cert_id):
+            break
+        keysets.append({"app_id": app_id, "cert_id": cert_id})
+        i += 1
+
+    if not keysets and EBAY_APP_ID and EBAY_CERT_ID:
+        keysets.append({"app_id": EBAY_APP_ID, "cert_id": EBAY_CERT_ID})
+
+    return keysets
+
+
+EBAY_KEYSETS = _load_keysets()
+
+# Per-keyset daily Browse API call cap. eBay's default tier is 5,000/day
+# per app — override with EBAY_DAILY_CALL_LIMIT if your approved limit differs.
+EBAY_DAILY_CALL_LIMIT = int(os.getenv("EBAY_DAILY_CALL_LIMIT", "5000"))
+
+# Where keyset call counts are tracked so rotation is coordinated across
+# separate `python main.py` subprocesses, not just within one run.
+EBAY_USAGE_FILE = os.getenv(
+    "EBAY_USAGE_FILE", str(Path(__file__).parent / ".ebay_usage.json")
+)
+
+if not EBAY_KEYSETS and not EBAY_DIRECT_TOKEN:
     print(
         "[config] WARNING: eBay credentials missing.\n"
-        "         Set EBAY_APP_ID and EBAY_CERT_ID env vars (see .env.example).",
+        "         Set EBAY_APP_ID_1/EBAY_CERT_ID_1 (or EBAY_APP_ID/EBAY_CERT_ID) "
+        "env vars (see .env.example).",
         file=sys.stderr,
     )
 
