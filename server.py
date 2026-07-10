@@ -20,8 +20,12 @@ Deploy (Render/Railway free tier):
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import json
+import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,7 +36,12 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+
 load_dotenv()
+
+logger = logging.getLogger("listjet.server")
+logging.basicConfig(level=logging.INFO)
+
 HERE = Path(__file__).parent
 CORE = HERE / "core"
 API_KEY = os.getenv("LISTJET_API_KEY", "")
@@ -49,6 +58,22 @@ if not API_KEY and not ALLOW_NO_AUTH:
     )
 MAX_ITEMS_CAP = int(os.getenv("LISTJET_MAX_ITEMS", "100"))
 TIMEOUT_S = int(os.getenv("LISTJET_TIMEOUT", "300"))
+
+# Cap how many pipeline subprocesses run at once. Each one is a real Python
+# process doing network I/O + CSV building — unbounded concurrency on a
+# small instance (e.g. Render free tier) can OOM or starve every other
+# request. Excess requests fail fast with a clear "server busy" message
+# instead of queueing invisibly behind a wall of subprocesses.
+MAX_CONCURRENT_GENERATIONS = int(os.getenv("LISTJET_MAX_CONCURRENT", "4"))
+_generation_slots = asyncio.Semaphore(MAX_CONCURRENT_GENERATIONS)
+
+# Reject a second concurrent /generate for the same account — defends
+# against double-clicks, duplicate browser tabs, or retried requests
+# racing each other and doing (and billing) the same work twice.
+_active_accounts: set[str] = set()
+_active_accounts_lock = asyncio.Lock()
+
+_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 app = FastAPI(title="ListJet API", version="1.0")
 
@@ -75,6 +100,12 @@ class GenerateRequest(BaseModel):
     pricing: dict | None = None
     # Optional store/site override: "US" or "eBayMotors"
     site_id: str | None = Field(default=None, pattern="^(US|eBayMotors)$")
+    # Opaque per-customer identifier (the web app's Supabase user id).
+    # Used to scope the "seen items" dedupe registry so one customer's
+    # search doesn't silently mark items as unavailable for another
+    # customer sourcing the same supplier/keyword. Optional so the CLI /
+    # single-tenant deployments keep working without it.
+    account_id: str | None = Field(default=None, max_length=128)
 
 
 def _has_ebay_creds() -> bool:
@@ -83,97 +114,173 @@ def _has_ebay_creds() -> bool:
     return bool(os.getenv("EBAY_APP_ID")) and bool(os.getenv("EBAY_CERT_ID"))
 
 
+def _check_api_key(x_api_key: str) -> None:
+    if not API_KEY and not ALLOW_NO_AUTH:
+        raise HTTPException(503, "Server auth not configured (LISTJET_API_KEY missing)")
+    # Constant-time comparison — a naive `!=` leaks timing information an
+    # attacker could use to brute-force the key one byte at a time.
+    if API_KEY and not hmac.compare_digest(x_api_key or "", API_KEY):
+        raise HTTPException(401, "Invalid API key")
+
+
 @app.get("/health")
 def health():
     return {"ok": True, "creds": _has_ebay_creds()}
 
 
 @app.post("/generate")
-def generate(req: GenerateRequest, x_api_key: str = Header(default="")):
-    if not API_KEY and not ALLOW_NO_AUTH:
-        raise HTTPException(503, "Server auth not configured (LISTJET_API_KEY missing)")
-    if API_KEY and x_api_key != API_KEY:
-        raise HTTPException(401, "Invalid API key")
+async def generate(req: GenerateRequest, x_api_key: str = Header(default="")):
+    _check_api_key(x_api_key)
 
     if not _has_ebay_creds():
         raise HTTPException(500, "Server missing eBay credentials")
 
+    account_id = (req.account_id or "").strip()
+    if account_id and not _ACCOUNT_ID_RE.match(account_id):
+        raise HTTPException(400, "Invalid account identifier")
+
+    reserved_account = False
+    if account_id:
+        async with _active_accounts_lock:
+            if account_id in _active_accounts:
+                raise HTTPException(
+                    409, "A generation is already running for your account — "
+                    "wait for it to finish before starting another."
+                )
+            _active_accounts.add(account_id)
+            reserved_account = True
+
+    try:
+        acquired = False
+        try:
+            await asyncio.wait_for(_generation_slots.acquire(), timeout=1.0)
+            acquired = True
+        except asyncio.TimeoutError:
+            raise HTTPException(
+                503, "Server is at capacity — please try again in a few seconds."
+            )
+
+        try:
+            return await asyncio.to_thread(_run_generation, req, account_id)
+        finally:
+            if acquired:
+                _generation_slots.release()
+    finally:
+        if reserved_account:
+            async with _active_accounts_lock:
+                _active_accounts.discard(account_id)
+
+
+def _run_generation(req: GenerateRequest, account_id: str) -> dict:
+    """Blocking pipeline run — executed off the event loop via to_thread."""
     run_id = uuid.uuid4().hex[:12]
     workdir = Path(tempfile.gettempdir()) / f"listjet_{run_id}"
     workdir.mkdir(parents=True, exist_ok=True)
 
-    # Per-request config: defaults + user's pricing/site overrides
-    cfg: dict = {"supplier": {"seller_id": req.seller}}
-    if req.pricing:
-        allowed = {"source_buffer", "price_offset", "ad_rate",
-                   "marketplace_fee", "other_deduction", "target_profit"}
-        cfg["pricing"] = {k: float(v) for k, v in req.pricing.items()
-                          if k in allowed}
-    if req.site_id:
-        cfg["store"] = {"site_id": req.site_id}
-    cfg_path = workdir / "config.json"
-    cfg_path.write_text(json.dumps(cfg))
-
-    cmd = [
-        sys.executable, str(CORE / "main.py"),
-        "--config", str(cfg_path),
-        "--keyword", req.keyword,
-        "--seller", req.seller,
-        "--condition", req.condition,
-        "--quantity", str(req.quantity),
-        "--max-items", str(min(req.max_items, MAX_ITEMS_CAP)),
-        "--location", req.location,
-        "--postal", req.postal,
-        "--dispatch", str(req.dispatch),
-        "--output-dir", str(workdir),
-        "--json",
-    ]
-    if req.min_price is not None:
-        cmd += ["--min-price", str(req.min_price)]
-    if req.max_price is not None:
-        cmd += ["--max-price", str(req.max_price)]
-
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True,
-            timeout=TIMEOUT_S, cwd=str(CORE),
-        )
-    except subprocess.TimeoutExpired:
-        raise HTTPException(504, "Generation timed out — try fewer items")
+        # Per-request config: defaults + user's pricing/site overrides
+        cfg: dict = {"supplier": {"seller_id": req.seller}}
+        if req.pricing:
+            allowed = {"source_buffer", "price_offset", "ad_rate",
+                       "marketplace_fee", "other_deduction", "target_profit"}
+            cfg["pricing"] = {k: float(v) for k, v in req.pricing.items()
+                              if k in allowed}
+        if req.site_id:
+            cfg["store"] = {"site_id": req.site_id}
+        cfg_path = workdir / "config.json"
+        cfg_path.write_text(json.dumps(cfg))
 
-    # main.py prints one JSON object to stdout in --json mode
-    try:
-        result = json.loads(proc.stdout.strip().splitlines()[-1])
-    except Exception:
-        detail = (proc.stderr or proc.stdout or "")[-800:]
-        raise HTTPException(500, f"Pipeline error: {detail}")
+        cmd = [
+            sys.executable, str(CORE / "main.py"),
+            "--config", str(cfg_path),
+            "--keyword", req.keyword,
+            "--seller", req.seller,
+            "--condition", req.condition,
+            "--quantity", str(req.quantity),
+            "--max-items", str(min(req.max_items, MAX_ITEMS_CAP)),
+            "--location", req.location,
+            "--postal", req.postal,
+            "--dispatch", str(req.dispatch),
+            "--output-dir", str(workdir),
+            "--json",
+        ]
+        if req.min_price is not None:
+            cmd += ["--min-price", str(req.min_price)]
+        if req.max_price is not None:
+            cmd += ["--max-price", str(req.max_price)]
+        if account_id:
+            cmd += ["--account-id", account_id]
 
-    if result.get("status") == "quota_exhausted":
-        raise HTTPException(429, "; ".join(result.get("errors", ["eBay daily call limit reached"])))
-    if result.get("status") == "error":
-        raise HTTPException(422, "; ".join(result.get("errors", ["unknown"])))
-    if result.get("status") == "empty":
-        return {"status": "empty", "message": result.get("message", "No new items.")}
-
-    # Attach CSV file contents so the browser can download them
-    def read(p: str | None) -> str | None:
         try:
-            return Path(p).read_text(encoding="utf-8-sig") if p else None
-        except Exception:
-            return None
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True,
+                timeout=TIMEOUT_S, cwd=str(CORE),
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(504, "Generation timed out — try fewer items")
 
-    return {
-        "status": "success",
-        "rows": result.get("rows", 0),
-        "total_value": result.get("total_value", 0),
-        "keyword": result.get("keyword"),
-        "supplier": result.get("supplier"),
-        "ebay_csv": {
-            "filename": Path(result["ebay_csv"]).name if result.get("ebay_csv") else None,
-            "content": read(result.get("ebay_csv")),
-        },
-        "tracking_csv": {
-            "filename": Path(result["tracking_csv"]).name if result.get("tracking_csv") else None,
-            "content": read(result.get("tracking_csv")),
-        },
-    }
+        # main.py prints one JSON object to stdout in --json mode. Never
+        # forward raw stdout/stderr to the client — it can contain file
+        # paths, stack traces, or other internals. Log it server-side and
+        # surface a clean, generic message instead.
+        try:
+            result = json.loads(proc.stdout.strip().splitlines()[-1])
+        except Exception:
+            logger.error(
+                "pipeline run %s produced no parseable JSON (exit=%s)\nstdout: %s\nstderr: %s",
+                run_id, proc.returncode, proc.stdout[-2000:], proc.stderr[-2000:],
+            )
+            raise HTTPException(
+                500, "Something went wrong while generating your listings. "
+                "Please try again — if this keeps happening, contact support."
+            )
+
+        status = result.get("status")
+        if status == "quota_exhausted":
+            raise HTTPException(429, "; ".join(result.get("errors", ["eBay daily call limit reached"])))
+        if status == "auth_error":
+            logger.error("pipeline run %s auth error: %s", run_id, result.get("errors"))
+            raise HTTPException(
+                503, "The listing service is temporarily unavailable. Please try again shortly."
+            )
+        if status == "error":
+            errors = result.get("errors") or ["unknown error"]
+            logger.warning("pipeline run %s error: %s", run_id, errors)
+            # These are input-validation-shaped errors raised deliberately by
+            # the pipeline (bad location, bad postal code, etc.) — safe to
+            # show verbatim, unlike an uncaught exception.
+            raise HTTPException(422, "; ".join(str(e) for e in errors)[:500])
+        if status == "empty":
+            return {"status": "empty", "message": result.get("message", "No new items.")}
+
+        # Attach CSV file contents so the browser can download them
+        def read(p: str | None) -> str | None:
+            try:
+                return Path(p).read_text(encoding="utf-8-sig") if p else None
+            except Exception:
+                return None
+
+        return {
+            "status": "success",
+            "rows": result.get("rows", 0),
+            "total_value": result.get("total_value", 0),
+            "keyword": result.get("keyword"),
+            "supplier": result.get("supplier"),
+            "ebay_csv": {
+                "filename": Path(result["ebay_csv"]).name if result.get("ebay_csv") else None,
+                "content": read(result.get("ebay_csv")),
+            },
+            "tracking_csv": {
+                "filename": Path(result["tracking_csv"]).name if result.get("tracking_csv") else None,
+                "content": read(result.get("tracking_csv")),
+            },
+        }
+    finally:
+        # Best-effort cleanup — the CSV contents are already read into the
+        # response above, so the temp workdir is no longer needed. Ignore
+        # errors (e.g. read-only filesystem) rather than fail the request.
+        try:
+            import shutil
+            shutil.rmtree(workdir, ignore_errors=True)
+        except Exception:
+            pass

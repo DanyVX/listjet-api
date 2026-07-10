@@ -53,6 +53,7 @@ from typing import Optional
 import config
 import pricing
 import describe
+import search
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -89,71 +90,176 @@ def _clean(val) -> str:
     return re.sub(r" {2,}", " ", s).strip()
 
 
-def _rewrite_title(title: str) -> str:
-    """
-    Reformat title to: Part Name Year Make/Model, Driver/Passenger Side
-    Falls back gracefully if any component can't be extracted.
-    """
-    import re as _re
+# ═══════════════════════════════════════════════════════════════════
+#  SEO TITLE GENERATION  (Phase 4)
+#  Composes a fresh, keyword-optimised title instead of lightly
+#  reformatting the supplier's own listing title. Order front-loads the
+#  terms buyers actually search for (year/fitment, brand, part type,
+#  position, distinguishing attribute), de-duplicates words, and never
+#  exceeds eBay's 80-character title limit.
+# ═══════════════════════════════════════════════════════════════════
 
-    t = title.strip()
+_YEAR_RANGE_RE = re.compile(r'((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})|\b((?:19|20)\d{2})\b')
+_SIDE_PAIR_RE   = re.compile(r'\bLH\b.*\bRH\b|\bRH\b.*\bLH\b|\bpair\b|\bset of 2\b|\bboth sides?\b', re.IGNORECASE)
+_SIDE_DRIVER_RE = re.compile(r'\bdriver\b|\bLH\b|\bleft\b', re.IGNORECASE)
+_SIDE_PASS_RE   = re.compile(r'\bpassenger\b|\bRH\b|\bright\b', re.IGNORECASE)
+_POS_FRONT_RE   = re.compile(r'\bfront\b', re.IGNORECASE)
+_POS_REAR_RE    = re.compile(r'\brear\b', re.IGNORECASE)
 
-    # Extract year range e.g. 2018-2020 or 2018 2020 or 2018
-    year_match = _re.search(r'((?:19|20)\d{2}[\s\-–]+(?:19|20)\d{2}|(?:19|20)\d{2})', t)
-    year = year_match.group(0).replace(' ', '-') if year_match else ''
+_TITLE_NOISE_RE = re.compile(
+    r'\b(for|fits?|new|brand|oem|replacement|capa|certified|genuine|'
+    r'quality|premium|direct\s*fit|ready\s*to\s*paint|assembly|unit|'
+    r'style|item|part|w/?|with)\b',
+    re.IGNORECASE,
+)
 
-    # Normalise side — always Driver/Passenger, detect Pair first
-    side = ''
-    if _re.search(r'\bLH\b.*\bRH\b|\bRH\b.*\bLH\b|\bpair\b|\bset of 2\b|\bboth\b', t, _re.IGNORECASE):
-        side = 'Pair'
-    elif _re.search(r'\bdriver\b|\bLH\b|\bleft\b', t, _re.IGNORECASE):
-        side = 'Driver Side'
-    elif _re.search(r'\bpassenger\b|\bRH\b|\bright\b', t, _re.IGNORECASE):
-        side = 'Passenger Side'
+_MODEL_STOP_WORDS = {
+    "for", "fits", "fit", "new", "brand", "oem", "replacement", "capa",
+    "certified", "genuine", "quality", "premium", "assembly", "unit",
+    "style", "front", "rear", "left", "right", "driver", "passenger",
+    "upper", "lower", "lh", "rh", "pair", "primed", "painted", "chrome",
+    "black", "textured", "unpainted", "with", "w/", "side", "sedan",
+    "coupe", "suv", "truck", "van", "pickup",
+}
 
-    # Strip year, side keywords, and noise words to isolate part + make/model
-    clean = t
-    if year_match:
-        clean = clean[:year_match.start()] + clean[year_match.end():]
-    noise = [
-        r'\bdriver\b', r'\bpassenger\b', r'\bLH\b', r'\bRH\b',
-        r'\bleft\b', r'\bright\b', r'\bpair\b', r'\bset of 2\b',
-        r'\bboth sides?\b', r'\bfor\b', r'\bfits?\b', r'\bnew\b',
-        r'\bbrand\b', r'\bOEM\b', r'\breplacement\b', r'\bprimed\b',
-        r'\bCAPA\b', r'\bcertified\b', r'\bdirect fit\b', r'\bready to paint\b',
-        r'\bassembly\b', r'\bunit\b', r'\bside\b', r'\bstyle\b',
-    ]
-    for n in noise:
-        clean = _re.sub(n, ' ', clean, flags=_re.IGNORECASE)
-    # Preserve hyphens in model names like F-150, CR-V before stripping
-    clean = _re.sub(r'(?<=[A-Z])-(?=\d)|(?<=\d)-(?=[A-Z])', '§', clean)
-    clean = _re.sub(r'[,–]+', ' ', clean)
-    clean = clean.replace('§', '-')
-    clean = _re.sub(r' {2,}', ' ', clean).strip()
-
-    # Build: "Part+Model Year, Side" or fallback
-    if year:
-        result = f"{clean} {year}"
-    else:
-        result = clean
-
-    if side:
-        candidate = f"{result}, {side}"
-        if len(candidate) <= 80:
-            return candidate
-        # Drop side if too long
-        if len(result) <= 80:
-            return result
-
-    return result[:80]
+_ATTR_SPEC_KEYS = ["Surface Finish", "Finish", "Material", "Color"]
+_ATTR_WORDS = ["primed", "painted", "chrome", "black", "textured", "unpainted", "powder coated"]
 
 
-def _clean_title(raw: str) -> str:
-    """Sanitise title: strip forbidden chars, reformat, cap at 80 chars."""
+def _clean_title_source(raw: str) -> str:
+    """Strip HTML/forbidden characters before parsing a title for SEO generation."""
     t = _clean(raw)
     t = _TITLE_FORBIDDEN.sub(" ", t)
-    t = _rewrite_title(t)
-    return re.sub(r" {2,}", " ", t).strip()[:80]
+    return re.sub(r" {2,}", " ", t).strip()
+
+
+def _extract_year(source: str) -> str:
+    m = _YEAR_RANGE_RE.search(source)
+    if m and m.group(1) and m.group(2):
+        return f"{m.group(1)}-{m.group(2)}"
+
+    # No explicit "2015-2017" style range — titles sometimes list each
+    # covered year separately ("2015 2016 2017 Toyota Camry"). Collapse
+    # those into a range instead of only keeping the first one.
+    years = sorted({int(y) for y in re.findall(r'\b(19\d{2}|20\d{2})\b', source)})
+    if not years:
+        return ""
+    if len(years) == 1:
+        return str(years[0])
+    return f"{years[0]}-{years[-1]}"
+
+
+def _extract_position(source: str) -> str:
+    front_rear = "Front" if _POS_FRONT_RE.search(source) else "Rear" if _POS_REAR_RE.search(source) else ""
+    if _SIDE_PAIR_RE.search(source):
+        side = "Pair"
+    elif _SIDE_DRIVER_RE.search(source):
+        side = "Driver Side"
+    elif _SIDE_PASS_RE.search(source):
+        side = "Passenger Side"
+    else:
+        side = ""
+    return " ".join(p for p in (front_rear, side) if p)
+
+
+def _extract_model(source: str, brand: str) -> str:
+    """Best-effort model guess: word(s) immediately following the brand
+    name, stopping at the first noise/position/year word so we don't
+    swallow unrelated parts of the title."""
+    if not brand:
+        return ""
+    m = re.search(rf'\b{re.escape(brand)}\b', source, re.IGNORECASE)
+    if not m:
+        return ""
+    words = []
+    for raw_word in source[m.end():].split()[:3]:
+        bare = re.sub(r'[^A-Za-z0-9\-]', '', raw_word).lower()
+        if not bare or bare in _MODEL_STOP_WORDS or re.fullmatch(r'(19|20)\d{2}', bare):
+            break
+        words.append(raw_word.strip(",."))
+    return " ".join(words)[:24]
+
+
+def _extract_attribute(source: str, specifics: dict) -> str:
+    for k in _ATTR_SPEC_KEYS:
+        v = (specifics or {}).get(k, "")
+        if v and v.strip().lower() not in ("does not apply", "n/a", "unknown", ""):
+            return v.strip()
+    low = source.lower()
+    for w in _ATTR_WORDS:
+        if w in low:
+            return w.title()
+    return ""
+
+
+def _dedupe_words(text: str) -> str:
+    """Remove case-insensitive duplicate words, keeping first occurrence."""
+    seen, out = set(), []
+    for w in text.split():
+        key = w.lower().strip(".,")
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        out.append(w)
+    return " ".join(out)
+
+
+def _title_case_words(phrase: str) -> str:
+    """Title-case a phrase while preserving acronyms/model codes as-is."""
+    out = []
+    for w in phrase.split():
+        if (w.isupper() and len(w) > 1) or any(c.isdigit() for c in w):
+            out.append(w)
+        else:
+            out.append(w[:1].upper() + w[1:].lower())
+    return " ".join(out)
+
+
+def _fit_to_limit(title: str, limit: int = 80) -> str:
+    """Trim to eBay's title length limit without cutting a word in half."""
+    if len(title) <= limit:
+        return title
+    truncated = title[:limit]
+    if " " in truncated:
+        truncated = truncated[:truncated.rfind(" ")]
+    return truncated.rstrip(",").strip()
+
+
+def generate_seo_title(raw_title: str, keyword: str, brand: str, specifics: dict) -> str:
+    """
+    Build a new, search-optimised title from extracted attributes rather
+    than lightly rewording the supplier's own title.
+
+    Field order (Year -> Brand -> Model -> Part type -> Position ->
+    Attribute) matches how buyers actually search auto parts and how
+    eBay's own title guidance ranks specificity. Every word is
+    deduplicated case-insensitively and the result never exceeds eBay's
+    80-character title limit, truncating on a word boundary if needed.
+    """
+    source = _clean_title_source(raw_title)
+
+    year      = _extract_year(source)
+    position  = _extract_position(source)
+    model     = _extract_model(source, brand)
+    attribute = _extract_attribute(source, specifics)
+
+    part_type = (keyword or "").strip()
+    if not part_type:
+        # No configured keyword to fall back on — better than a blank slot.
+        part_type = _TITLE_NOISE_RE.sub(" ", source)
+        part_type = re.sub(r'\b(19|20)\d{2}\b', " ", part_type)
+        part_type = re.sub(r"\s{2,}", " ", part_type).strip()
+
+    parts = [year, brand, model, _title_case_words(part_type), position, attribute]
+    title = " ".join(p.strip() for p in parts if p and p.strip())
+    title = _dedupe_words(title)
+    title = re.sub(r"\s{2,}", " ", title).strip()
+
+    if not title:
+        title = _title_case_words(source) or "Replacement Part"
+
+    return _fit_to_limit(title)
 
 
 def _best_category(keyword: str) -> str:
@@ -322,6 +428,91 @@ def _ensure_dirs():
         os.makedirs(d, exist_ok=True)
 
 
+def _source_price(summary: dict, detail: Optional[dict]) -> float:
+    """Return the supplier's listed price, preferring the full detail record."""
+    if detail and detail.get("price"):
+        try:
+            return float(detail["price"].get("value", 0))
+        except (TypeError, ValueError):
+            return 0.0
+    if summary.get("price"):
+        try:
+            return float(summary["price"].get("value", 0))
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  PUBLIC: CONFIDENCE GATE  (Phase 6 — reject weak/incomplete matches)
+# ═══════════════════════════════════════════════════════════════════
+
+_MIN_TITLE_WORDS = 3
+_MIN_KEYWORD_OVERLAP = 0.5  # at least half of the search keyword's words must appear in the title
+
+
+def assess_confidence(summary: dict, detail: Optional[dict], settings: dict) -> dict:
+    """
+    Decide whether a supplier item is trustworthy enough to turn into a
+    listing at all. It is better to skip an item than to publish a listing
+    built from missing, contradictory, or irrelevant source data.
+
+    Returns
+    -------
+    dict: {"ok": bool, "score": float 0..1, "reasons": list[str]}
+        reasons is always populated when ok is False, explaining exactly
+        why the item was rejected (surfaced in pipeline logs).
+    """
+    reasons: list[str] = []
+    src = detail or summary
+    title = _clean(src.get("title") or "")
+
+    if not title or len(title.split()) < _MIN_TITLE_WORDS:
+        reasons.append("title missing or too short to describe the item")
+
+    price = _source_price(summary, detail)
+    if price <= 0:
+        reasons.append("no usable supplier price")
+
+    photos = _extract_photos(summary, detail)
+    if not photos:
+        reasons.append("no product images")
+
+    if detail is not None and not detail.get("categoryId"):
+        reasons.append("no eBay category returned")
+
+    keyword = str(settings.get("keyword") or "").strip().lower()
+    if keyword and title:
+        kw_words = [w for w in re.findall(r"[a-z0-9]+", keyword) if len(w) > 2]
+        if kw_words:
+            title_l = title.lower()
+            hits = sum(1 for w in kw_words if re.search(rf"\b{re.escape(w)}\b", title_l))
+            overlap = hits / len(kw_words)
+            if overlap < _MIN_KEYWORD_OVERLAP:
+                reasons.append(
+                    f"title doesn't look like a '{settings.get('keyword')}' match "
+                    f"({hits}/{len(kw_words)} keyword words present)"
+                )
+
+        blocked = search._get_blocked_words(keyword)  # noqa: SLF001 — same-package reuse
+        if blocked and title:
+            hit = next((b for b in blocked if b in title.lower()), None)
+            if hit:
+                reasons.append(f"title contains excluded term '{hit}' (likely a sub-part/accessory)")
+
+    if price > 0:
+        price_result = pricing.calculate(price)
+        if not price_result["viable"]:
+            reasons.append(f"price not viable: {price_result['reason']}")
+
+    ok = not reasons
+    # Rough confidence score for logging/telemetry — not used for the gate
+    # itself (the gate is all-or-nothing on `reasons`), but useful signal.
+    checks = 5
+    score = round(max(0, checks - len(reasons)) / checks, 2)
+    return {"ok": ok, "score": score, "reasons": reasons}
+
+
 # ═══════════════════════════════════════════════════════════════════
 #  PUBLIC: BUILD ROW
 # ═══════════════════════════════════════════════════════════════════
@@ -346,9 +537,18 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
             _listing_price   — your calculated listing price (float)
     """
     src = detail or summary
+    raw_title = src.get("title") or ""
 
-    # ── Title ────────────────────────────────────────────────────────
-    title = _clean_title(src.get("title") or "")
+    # ── Item specifics ───────────────────────────────────────────────
+    csv_specifics, desc_specifics = _extract_specifics(detail)
+
+    # ── Brand ────────────────────────────────────────────────────────
+    # Extracted from the supplier's raw title/specifics before we replace
+    # the title text, since brand detection scans for known make names.
+    brand = _extract_brand(detail, _clean(raw_title))
+
+    # ── Title (Phase 4: generated, not copied) ────────────────────────
+    title = generate_seo_title(raw_title, settings.get("keyword", ""), brand, desc_specifics)
 
     # ── Seller Item ID (supplier's legacyItemId) ─────────────────────
     seller_item_id = str(
@@ -387,18 +587,8 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     # ── Photos ───────────────────────────────────────────────────────
     pics = _extract_photos(summary, detail)
 
-    # ── Item specifics ───────────────────────────────────────────────
-    csv_specifics, desc_specifics = _extract_specifics(detail)
-
-    # ── Brand ────────────────────────────────────────────────────────
-    brand = _extract_brand(detail, title)
-
     # ── Pricing via pricing.py ───────────────────────────────────────
-    source_price = 0.0
-    if detail and detail.get("price"):
-        source_price = float(detail["price"].get("value", 0))
-    elif summary.get("price"):
-        source_price = float(summary["price"].get("value", 0))
+    source_price = _source_price(summary, detail)
 
     price_result = pricing.calculate(source_price) if source_price > 0 else None
     if price_result and price_result["viable"]:

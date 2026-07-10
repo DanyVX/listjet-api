@@ -96,12 +96,14 @@ def _init_schema(con: sqlite3.Connection) -> None:
     """Create tables if they don't exist yet. Safe to call on every startup."""
     con.executescript("""
         CREATE TABLE IF NOT EXISTS seen_items (
-            seller_item_id  TEXT PRIMARY KEY,
+            account_id      TEXT NOT NULL DEFAULT '',
+            seller_item_id  TEXT NOT NULL,
             first_seen      TEXT NOT NULL,
             sku             TEXT NOT NULL DEFAULT '',
             title           TEXT NOT NULL DEFAULT '',
             our_price       REAL NOT NULL DEFAULT 0.0,
-            ebay_item_num   TEXT NOT NULL DEFAULT ''
+            ebay_item_num   TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (account_id, seller_item_id)
         );
 
         CREATE TABLE IF NOT EXISTS runs (
@@ -111,15 +113,59 @@ def _init_schema(con: sqlite3.Connection) -> None:
         );
     """)
     con.commit()
+    _migrate_legacy_schema(con)
+
+
+def _migrate_legacy_schema(con: sqlite3.Connection) -> None:
+    """
+    Upgrade a pre-multi-tenant database — where `seller_item_id` alone was
+    the PRIMARY KEY — to the (account_id, seller_item_id) composite key.
+
+    Why this matters: without an account_id, "seen" is a single GLOBAL set.
+    In a multi-tenant SaaS, that means the first paying customer who
+    searches a given supplier+keyword permanently exhausts it for every
+    other customer, who then silently get "no new items" for a supplier
+    they've never touched. Existing rows are preserved under
+    account_id='' (the same behaviour they always had), so nothing
+    previously marked seen becomes visible again — this only changes
+    behaviour for rows written *after* the migration.
+
+    Idempotent — a no-op once the table already has account_id.
+    """
+    cols = {row[1] for row in con.execute("PRAGMA table_info(seen_items)").fetchall()}
+    if "account_id" in cols:
+        return
+    con.executescript("""
+        ALTER TABLE seen_items RENAME TO seen_items_legacy;
+        CREATE TABLE seen_items (
+            account_id      TEXT NOT NULL DEFAULT '',
+            seller_item_id  TEXT NOT NULL,
+            first_seen      TEXT NOT NULL,
+            sku             TEXT NOT NULL DEFAULT '',
+            title           TEXT NOT NULL DEFAULT '',
+            our_price       REAL NOT NULL DEFAULT 0.0,
+            ebay_item_num   TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (account_id, seller_item_id)
+        );
+        INSERT INTO seen_items
+            (account_id, seller_item_id, first_seen, sku, title, our_price, ebay_item_num)
+        SELECT '', seller_item_id, first_seen, sku, title, our_price, ebay_item_num
+        FROM seen_items_legacy;
+        DROP TABLE seen_items_legacy;
+    """)
+    con.commit()
+    print("  [DEDUPE] Migrated seen_items to the per-account schema "
+          "(existing rows kept under the shared/global scope).")
 
 
 # ════════════════════════════════════════════════════════════════════
 #  PUBLIC API
 # ════════════════════════════════════════════════════════════════════
 
-def is_seen(seller_item_id: str) -> bool:
+def is_seen(seller_item_id: str, account_id: str = "") -> bool:
     """
-    Return True if this Seller Item ID has already been processed.
+    Return True if this Seller Item ID has already been processed for the
+    given account.
 
     Lookup is a single indexed PRIMARY KEY read — O(log n) regardless of
     how many rows are in the database.
@@ -128,6 +174,12 @@ def is_seen(seller_item_id: str) -> bool:
     ----------
     seller_item_id : str
         Whitespace is stripped; comparison is case-insensitive (stored upper).
+    account_id : str, optional
+        Scopes the lookup to one customer/account. Leave blank for the
+        legacy single-tenant/global scope (CLI usage, single-account
+        deployments). In a multi-tenant deployment this MUST be passed —
+        otherwise one customer's search permanently blocks the same item
+        from ever appearing for any other customer.
 
     Returns
     -------
@@ -135,21 +187,25 @@ def is_seen(seller_item_id: str) -> bool:
     """
     key = _key(seller_item_id)
     row = _conn().execute(
-        "SELECT 1 FROM seen_items WHERE seller_item_id = ?", (key,)
+        "SELECT 1 FROM seen_items WHERE account_id = ? AND seller_item_id = ?",
+        (_acct(account_id), key),
     ).fetchone()
     return row is not None
 
 
-def mark_seen(seller_item_id: str, meta: dict = None) -> None:
+def mark_seen(seller_item_id: str, account_id: str = "", meta: dict = None) -> None:
     """
-    Record a Seller Item ID as processed.
+    Record a Seller Item ID as processed for the given account.
 
-    If the ID is already in the database this is a no-op — first_seen is
-    never overwritten.
+    If the (account_id, seller_item_id) pair is already in the database
+    this is a no-op — first_seen is never overwritten.
 
     Parameters
     ----------
     seller_item_id : str
+    account_id : str, optional
+        See is_seen() — must match what was passed to is_seen() for the
+        same customer, or dedupe silently stops working for them.
     meta : dict, optional
         Accepted keys (all optional):
             sku       : str   — CustomLabel / SKU used in the CSV
@@ -157,6 +213,7 @@ def mark_seen(seller_item_id: str, meta: dict = None) -> None:
             our_price : float — the StartPrice written into the CSV
     """
     key   = _key(seller_item_id)
+    acct  = _acct(account_id)
     meta  = meta or {}
     sku   = str(meta.get("sku",       "")).strip()
     title = str(meta.get("title",     "")).strip()[:120]
@@ -165,15 +222,15 @@ def mark_seen(seller_item_id: str, meta: dict = None) -> None:
     _conn().execute(
         """
         INSERT OR IGNORE INTO seen_items
-            (seller_item_id, first_seen, sku, title, our_price, ebay_item_num)
-        VALUES (?, ?, ?, ?, ?, '')
+            (account_id, seller_item_id, first_seen, sku, title, our_price, ebay_item_num)
+        VALUES (?, ?, ?, ?, ?, ?, '')
         """,
-        (key, _now(), sku, title, price),
+        (acct, key, _now(), sku, title, price),
     )
     _conn().commit()
 
 
-def add_ebay_item_num(seller_item_id: str, ebay_item_num: str) -> None:
+def add_ebay_item_num(seller_item_id: str, ebay_item_num: str, account_id: str = "") -> None:
     """
     Store the live eBay Item Number for an already-recorded Seller Item ID.
 
@@ -184,47 +241,64 @@ def add_ebay_item_num(seller_item_id: str, ebay_item_num: str) -> None:
     ----------
     seller_item_id : str
     ebay_item_num  : str
+    account_id : str, optional
+        Must match the account_id the item was originally marked seen
+        under, or the update silently matches zero rows.
     """
     key = _key(seller_item_id)
     cur = _conn().execute(
-        "UPDATE seen_items SET ebay_item_num = ? WHERE seller_item_id = ?",
-        (str(ebay_item_num).strip(), key),
+        "UPDATE seen_items SET ebay_item_num = ? WHERE account_id = ? AND seller_item_id = ?",
+        (str(ebay_item_num).strip(), _acct(account_id), key),
     )
     _conn().commit()
     if cur.rowcount == 0:
         print(f"  [DEDUPE] Warning: {key} not in database — can't store eBay item num.")
 
 
-def seen_count() -> int:
-    """Return the total number of Seller Item IDs recorded in the database."""
-    row = _conn().execute("SELECT COUNT(*) FROM seen_items").fetchone()
+def seen_count(account_id: str | None = None) -> int:
+    """
+    Return the number of Seller Item IDs recorded in the database.
+
+    Pass account_id to scope the count to one customer; omit it (default)
+    for the total across every account, used for operational stats.
+    """
+    if account_id is None:
+        row = _conn().execute("SELECT COUNT(*) FROM seen_items").fetchone()
+    else:
+        row = _conn().execute(
+            "SELECT COUNT(*) FROM seen_items WHERE account_id = ?", (_acct(account_id),)
+        ).fetchone()
     return row[0] if row else 0
 
 
-def all_seen_ids() -> set:
+def all_seen_ids(account_id: str = "") -> set:
     """
-    Return a set of all recorded Seller Item IDs (upper-cased).
+    Return a set of all recorded Seller Item IDs (upper-cased) for one
+    account/scope.
 
     At 1,000 listings/day for a year this is ~365,000 strings (~10 MB in RAM).
     Acceptable for deduplication use.  If you ever need to handle millions of
     rows, replace callers with is_seen() point-lookups instead.
     """
-    rows = _conn().execute("SELECT seller_item_id FROM seen_items").fetchall()
+    rows = _conn().execute(
+        "SELECT seller_item_id FROM seen_items WHERE account_id = ?", (_acct(account_id),)
+    ).fetchall()
     return {row[0] for row in rows}
 
 
-def get_record(seller_item_id: str) -> dict:
+def get_record(seller_item_id: str, account_id: str = "") -> dict:
     """
     Return the full database record for a Seller Item ID, or {} if not found.
 
     Returns
     -------
-    dict with keys: seller_item_id, first_seen, sku, title, our_price,
-                    ebay_item_num
+    dict with keys: account_id, seller_item_id, first_seen, sku, title,
+                    our_price, ebay_item_num
     """
     key = _key(seller_item_id)
     row = _conn().execute(
-        "SELECT * FROM seen_items WHERE seller_item_id = ?", (key,)
+        "SELECT * FROM seen_items WHERE account_id = ? AND seller_item_id = ?",
+        (_acct(account_id), key),
     ).fetchone()
     return dict(row) if row else {}
 
@@ -304,6 +378,11 @@ def save() -> None:
 def _key(seller_item_id: str) -> str:
     """Normalise a Seller Item ID to upper-case with whitespace stripped."""
     return str(seller_item_id).strip().upper()
+
+
+def _acct(account_id: str | None) -> str:
+    """Normalise an account id the same way across every call site."""
+    return str(account_id or "").strip()
 
 
 def _now() -> str:

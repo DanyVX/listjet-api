@@ -44,6 +44,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", help="Path to config.json")
     p.add_argument("--keyword", help="Search keyword (enables non-interactive mode)")
     p.add_argument("--seller", help="Override supplier eBay username for this run")
+    p.add_argument("--account-id", default="",
+                   help="Opaque per-customer id used to scope the seen-items "
+                        "dedupe registry in multi-tenant deployments")
     p.add_argument("--min-price", type=float, default=None)
     p.add_argument("--max-price", type=float, default=None)
     p.add_argument("--condition", choices=["ANY", "NEW", "USED"], default="ANY")
@@ -75,7 +78,7 @@ import search            # noqa: E402
 import dedupe            # noqa: E402
 import build             # noqa: E402
 import diagnose          # noqa: E402
-from auth import EbayQuotaExhaustedError  # noqa: E402
+from auth import EbayQuotaExhaustedError, EbayAuthError  # noqa: E402
 
 JSON_MODE = ARGS.json
 
@@ -120,16 +123,17 @@ def settings_from_args() -> dict:
         min_p, max_p = max_p, min_p
 
     return {
-        "keyword":   ARGS.keyword.strip(),
-        "min_price": min_p,
-        "max_price": max_p,
-        "condition": None if ARGS.condition == "ANY" else ARGS.condition,
-        "quantity":  max(1, ARGS.quantity),
-        "max_items": max(1, ARGS.max_items),
-        "location":  location.strip(),
-        "postal":    postal.strip(),
-        "dispatch":  ARGS.dispatch if ARGS.dispatch is not None
-                     else int(config.FIXED_DISPATCH_DAYS),
+        "keyword":    ARGS.keyword.strip(),
+        "min_price":  min_p,
+        "max_price":  max_p,
+        "condition":  None if ARGS.condition == "ANY" else ARGS.condition,
+        "quantity":   max(1, ARGS.quantity),
+        "max_items":  max(1, ARGS.max_items),
+        "location":   location.strip(),
+        "postal":     postal.strip(),
+        "dispatch":   ARGS.dispatch if ARGS.dispatch is not None
+                      else int(config.FIXED_DISPATCH_DAYS),
+        "account_id": (ARGS.account_id or "").strip(),
     }
 
 
@@ -226,6 +230,7 @@ def settings_interactive() -> dict:
         "keyword": keyword, "min_price": min_price, "max_price": max_price,
         "condition": condition, "quantity": quantity, "max_items": max_items,
         "location": location, "postal": postal, "dispatch": dispatch,
+        "account_id": (ARGS.account_id or "").strip(),
     }
 
     mn = f"${min_price:.2f}" if min_price else "Any"
@@ -253,6 +258,7 @@ def search_and_filter(settings: dict) -> list:
     if not summaries:
         return []
     dedupe.load()
+    account_id = settings.get("account_id") or ""
     new_summaries, skipped = [], 0
     excl = getattr(config, "EXCLUDE_TITLE_KEYWORDS", [])
     for summary in summaries:
@@ -261,7 +267,7 @@ def search_and_filter(settings: dict) -> list:
         if excl and any(x in title_l for x in excl):
             skipped += 1
             continue
-        if dedupe.is_seen(seller_id):
+        if dedupe.is_seen(seller_id, account_id=account_id):
             skipped += 1
             continue
         new_summaries.append(summary)
@@ -271,9 +277,10 @@ def search_and_filter(settings: dict) -> list:
     return new_summaries
 
 
-def fetch_and_build(summaries: list, settings: dict) -> list:
+def fetch_and_build(summaries: list, settings: dict) -> tuple[list, dict]:
     log(f"[main] Fetching details for {len(summaries)} item(s)...")
-    rows, skipped = [], 0
+    account_id = settings.get("account_id") or ""
+    rows, skipped, low_confidence = [], 0, 0
     for idx, summary in enumerate(summaries, 1):
         seller_id = str(summary.get("legacyItemId") or summary.get("itemId") or "").strip()
         title_preview = (summary.get("title") or "")[:42]
@@ -282,20 +289,32 @@ def fetch_and_build(summaries: list, settings: dict) -> list:
             log(f"  {idx:<4} {title_preview:<44} [SKIP] no detail/categoryId")
             skipped += 1
             continue
+
+        verdict = build.assess_confidence(summary, detail, settings)
+        if not verdict["ok"]:
+            log(f"  {idx:<4} {title_preview:<44} [SKIP] low confidence: {'; '.join(verdict['reasons'])}")
+            low_confidence += 1
+            # Still mark it seen — re-fetching the same bad listing on every
+            # future run wastes API quota for a result we already rejected.
+            dedupe.mark_seen(seller_id, account_id=account_id, meta={"title": title_preview})
+            continue
+
         row = build.build_row(summary, detail, settings)
         rows.append(row)
         log(f"  {idx:<4} {title_preview:<44} "
             f"${row.get('_source_price', 0):>8.2f} -> ${row.get('_listing_price', 0):>8.2f}")
-        dedupe.mark_seen(seller_id, meta={
+        dedupe.mark_seen(seller_id, account_id=account_id, meta={
             "sku": row.get("CustomLabel", ""),
             "title": row.get("_title", ""),
             "our_price": row.get("_listing_price", 0.0),
         })
         time.sleep(0.3)
     if skipped:
-        log(f"  [INFO] {skipped} item(s) skipped.")
+        log(f"  [INFO] {skipped} item(s) skipped (no detail).")
+    if low_confidence:
+        log(f"  [INFO] {low_confidence} item(s) skipped (low confidence — no listing generated).")
     log(f"  {len(rows)} row(s) built.\n")
-    return rows
+    return rows, {"skipped_no_detail": skipped, "skipped_low_confidence": low_confidence}
 
 
 def main() -> None:
@@ -313,14 +332,27 @@ def main() -> None:
                 log("\n[main] No new items found.\n")
             sys.exit(0)
 
-        rows = fetch_and_build(new_summaries, settings)
+        rows, build_stats = fetch_and_build(new_summaries, settings)
         if not rows:
             dedupe.update_stats()
-            if JSON_MODE:
-                print(json.dumps({"status": "empty",
-                                  "message": "No rows built."}))
+            if build_stats["skipped_low_confidence"] and not build_stats["skipped_no_detail"]:
+                message = (
+                    f"Found {build_stats['skipped_low_confidence']} matching item(s), but none were "
+                    "confident matches (missing price, missing photos, or a weak keyword match) — "
+                    "no listings were generated rather than risk a bad one."
+                )
+            elif build_stats["skipped_low_confidence"] or build_stats["skipped_no_detail"]:
+                message = (
+                    f"Found {len(new_summaries)} item(s), but none had enough usable data to list "
+                    f"({build_stats['skipped_no_detail']} unavailable, "
+                    f"{build_stats['skipped_low_confidence']} low-confidence)."
+                )
             else:
-                log("\n[main] No rows built.\n")
+                message = "No rows built."
+            if JSON_MODE:
+                print(json.dumps({"status": "empty", "message": message}))
+            else:
+                log(f"\n[main] {message}\n")
             sys.exit(0)
 
         ebay_path, tracking_path = build.save_both(rows, settings)
@@ -359,6 +391,14 @@ def main() -> None:
     except EbayQuotaExhaustedError as exc:
         if JSON_MODE:
             print(json.dumps({"status": "quota_exhausted", "errors": [str(exc)]}))
+            sys.exit(1)
+        raise
+    except EbayAuthError as exc:
+        # Backend/credentials problem, not a user input problem — server.py
+        # maps this to a 503 instead of a 422 so the web app tells the user
+        # "try again shortly" rather than "fix your search".
+        if JSON_MODE:
+            print(json.dumps({"status": "auth_error", "errors": [str(exc)]}))
             sys.exit(1)
         raise
     except Exception as exc:  # surfaced legibly for the web backend
