@@ -78,7 +78,7 @@ def parse_args() -> argparse.Namespace:
                    help='JSON object string mapping item id -> price, e.g. '
                         '\'{"233514110264": 24.99}\'')
     p.add_argument("--bulk-adjust-pct", type=float, default=None,
-                   help="Apply a batch-wide % price change after per-item pricing, "
+                   help="Apply a batch-wide %% price change after per-item pricing, "
                         "e.g. 10 for +10%%, -15 for -15%%")
     p.add_argument("--round-99", action="store_true",
                    help="Round every listing price down to the nearest .99")
