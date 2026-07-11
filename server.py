@@ -74,6 +74,7 @@ _active_accounts: set[str] = set()
 _active_accounts_lock = asyncio.Lock()
 
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_ITEM_ID_RE = re.compile(r"^\d{9,19}$")
 
 app = FastAPI(title="ListJet API", version="1.0")
 
@@ -86,8 +87,13 @@ app.add_middleware(
 
 
 class GenerateRequest(BaseModel):
-    keyword: str = Field(min_length=1, max_length=120)
-    seller: str = Field(min_length=1, max_length=80)
+    # Two mutually-usable entry points:
+    #   1. keyword + seller  — discover items by searching a supplier
+    #   2. item_ids          — list exactly these eBay item numbers
+    # The endpoint validates that at least one is fully provided.
+    keyword: str | None = Field(default=None, max_length=120)
+    seller: str | None = Field(default=None, max_length=80)
+    item_ids: list[str] | None = Field(default=None, max_length=200)
     min_price: float | None = Field(default=None, ge=0)
     max_price: float | None = Field(default=None, ge=0)
     condition: str = Field(default="ANY", pattern="^(ANY|NEW|USED)$")
@@ -139,6 +145,26 @@ async def generate(req: GenerateRequest, x_api_key: str = Header(default="")):
     if account_id and not _ACCOUNT_ID_RE.match(account_id):
         raise HTTPException(400, "Invalid account identifier")
 
+    # Exactly-one-of validation for the two entry points.
+    item_ids = []
+    seen = set()
+    for raw_id in req.item_ids or []:
+        iid = str(raw_id).strip()
+        if not iid or iid in seen:
+            continue
+        seen.add(iid)
+        if not _ITEM_ID_RE.match(iid):
+            raise HTTPException(
+                400, f"'{iid[:40]}' is not a valid eBay item number — "
+                "item numbers are 9-19 digits (find them in the listing URL)."
+            )
+        item_ids.append(iid)
+    if not item_ids and not ((req.keyword or "").strip() and (req.seller or "").strip()):
+        raise HTTPException(
+            400, "Provide either a supplier username and keyword to search, "
+            "or a list of eBay item numbers to list directly."
+        )
+
     reserved_account = False
     if account_id:
         async with _active_accounts_lock:
@@ -161,7 +187,7 @@ async def generate(req: GenerateRequest, x_api_key: str = Header(default="")):
             )
 
         try:
-            return await asyncio.to_thread(_run_generation, req, account_id)
+            return await asyncio.to_thread(_run_generation, req, account_id, item_ids)
         finally:
             if acquired:
                 _generation_slots.release()
@@ -171,7 +197,7 @@ async def generate(req: GenerateRequest, x_api_key: str = Header(default="")):
                 _active_accounts.discard(account_id)
 
 
-def _run_generation(req: GenerateRequest, account_id: str) -> dict:
+def _run_generation(req: GenerateRequest, account_id: str, item_ids: list[str]) -> dict:
     """Blocking pipeline run — executed off the event loop via to_thread."""
     run_id = uuid.uuid4().hex[:12]
     workdir = Path(tempfile.gettempdir()) / f"listjet_{run_id}"
@@ -179,7 +205,7 @@ def _run_generation(req: GenerateRequest, account_id: str) -> dict:
 
     try:
         # Per-request config: defaults + user's pricing/site overrides
-        cfg: dict = {"supplier": {"seller_id": req.seller}}
+        cfg: dict = {"supplier": {"seller_id": (req.seller or "").strip()}}
         if req.pricing:
             allowed = {"source_buffer", "price_offset", "ad_rate",
                        "marketplace_fee", "other_deduction", "target_profit"}
@@ -190,20 +216,27 @@ def _run_generation(req: GenerateRequest, account_id: str) -> dict:
         cfg_path = workdir / "config.json"
         cfg_path.write_text(json.dumps(cfg))
 
+        max_items = min(req.max_items, MAX_ITEMS_CAP)
         cmd = [
             sys.executable, str(CORE / "main.py"),
-            "--config", str(cfg_path),
-            "--keyword", req.keyword,
-            "--seller", req.seller,
             "--condition", req.condition,
+            "--config", str(cfg_path),
             "--quantity", str(req.quantity),
-            "--max-items", str(min(req.max_items, MAX_ITEMS_CAP)),
+            "--max-items", str(max_items),
             "--location", req.location,
             "--postal", req.postal,
             "--dispatch", str(req.dispatch),
             "--output-dir", str(workdir),
             "--json",
         ]
+        if item_ids:
+            # Direct-listing mode: exact item numbers, no search. Trim to
+            # the same per-request cap the search path honours.
+            cmd += ["--item-ids", ",".join(item_ids[:max_items])]
+        if (req.keyword or "").strip():
+            cmd += ["--keyword", req.keyword.strip()]
+        if (req.seller or "").strip():
+            cmd += ["--seller", req.seller.strip()]
         if req.min_price is not None:
             cmd += ["--min-price", str(req.min_price)]
         if req.max_price is not None:

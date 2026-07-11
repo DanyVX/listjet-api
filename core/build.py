@@ -759,7 +759,7 @@ def save_ebay_csv(rows: list, settings: dict) -> str:
         return ""
 
     ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
-    slug = _slug(settings.get("keyword", "items"))
+    slug = _slug(settings.get("keyword") or "items")
     _ensure_dirs()
     path = os.path.join(DIR_UPLOADS, f"ebay_upload_{slug}_{ts}.csv")
 
@@ -837,7 +837,7 @@ def save_swyft_csv(rows: list, settings: dict, start_row_num: int = 1) -> str:
         return ""
 
     ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
-    slug = _slug(settings.get("keyword", "items"))
+    slug = _slug(settings.get("keyword") or "items")
     _ensure_dirs()
     path = os.path.join(DIR_SWYFT, f"tracking_{slug}_{ts}.csv")
 
