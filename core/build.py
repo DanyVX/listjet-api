@@ -667,15 +667,31 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     # ── Photos ───────────────────────────────────────────────────────
     pics = _extract_photos(summary, detail)
 
-    # ── Pricing via pricing.py ───────────────────────────────────────
+    # ── Pricing via pricing.py, or a manual override ─────────────────
     source_price = _source_price(summary, detail)
 
-    price_result = pricing.calculate(source_price, _pricing_config()) if source_price > 0 else None
-    if price_result and price_result["viable"]:
-        listing_price = price_result["listing_price"]
+    manual_override = None
+    if settings.get("pricing_mode") == "manual":
+        manual_prices = settings.get("manual_prices") or {}
+        for key in (seller_item_id, legacy_id):
+            if key and str(key) in manual_prices:
+                try:
+                    manual_override = round(max(0.0, float(manual_prices[str(key)])), 2)
+                except (TypeError, ValueError):
+                    manual_override = None
+                break
+
+    if manual_override is not None:
+        listing_price = manual_override
+        price_source = "manual"
     else:
-        # Fallback: 30% markup with $0.99 floor
-        listing_price = max(round(source_price * 1.30, 2), 0.99) if source_price else 9.99
+        price_result = pricing.calculate(source_price, _pricing_config()) if source_price > 0 else None
+        if price_result and price_result["viable"]:
+            listing_price = price_result["listing_price"]
+        else:
+            # Fallback: 30% markup with $0.99 floor
+            listing_price = max(round(source_price * 1.30, 2), 0.99) if source_price else 9.99
+        price_source = "automatic"
 
     # ── Description via describe.py ──────────────────────────────────
     html_desc = describe.build_description(
@@ -725,9 +741,80 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     row["_seller_item_id"] = seller_item_id
     row["_source_price"]   = source_price
     row["_listing_price"]  = listing_price
+    row["_price_source"]   = price_source
     row["_title"]          = title
 
     return row
+
+
+# ═══════════════════════════════════════════════════════════════════
+#  PUBLIC: BULK PRICE ADJUSTMENTS  (applied after all rows are built)
+# ═══════════════════════════════════════════════════════════════════
+
+def apply_bulk_pricing(rows: list, settings: dict) -> dict:
+    """
+    Apply batch-wide price adjustments on top of each row's already-computed
+    price (automatic formula or manual override). Runs as a distinct pass so
+    every adjustment is visible in the price summary before export.
+
+    settings keys (all optional):
+        bulk_adjust_pct   float  — e.g. 10 = +10%, -15 = -15%
+        round_99          bool   — round each price down to the nearest .99
+        min_price         float  — clamp floor
+        max_price         float  — clamp ceiling
+        locked_items      list[str] — seller item ids excluded from every
+                                       adjustment below (manual prices you
+                                       don't want touched)
+
+    Returns a summary dict: {"adjusted": int, "locked": int}
+    """
+    import math
+
+    locked = {str(x) for x in (settings.get("locked_items") or [])}
+    pct = settings.get("bulk_adjust_pct")
+    try:
+        pct = float(pct) if pct is not None else 0.0
+    except (TypeError, ValueError):
+        pct = 0.0
+    round99 = bool(settings.get("round_99"))
+    min_p = settings.get("min_price")
+    max_p = settings.get("max_price")
+    try:
+        min_p = float(min_p) if min_p is not None else None
+    except (TypeError, ValueError):
+        min_p = None
+    try:
+        max_p = float(max_p) if max_p is not None else None
+    except (TypeError, ValueError):
+        max_p = None
+
+    adjusted = 0
+    locked_count = 0
+    for row in rows:
+        iid = str(row.get("_seller_item_id") or "")
+        if iid and iid in locked:
+            locked_count += 1
+            continue
+        try:
+            p = float(row.get("_listing_price", 0))
+        except (TypeError, ValueError):
+            continue
+        original = p
+        if pct:
+            p = p * (1 + pct / 100)
+        if round99:
+            p = (math.floor(p) + 0.99) if p >= 1 else 0.99
+        if min_p is not None:
+            p = max(p, min_p)
+        if max_p is not None:
+            p = min(p, max_p)
+        p = round(max(p, 0.0), 2)
+        if p != original:
+            adjusted += 1
+        row["_listing_price"] = p
+        row["StartPrice"] = f"{p:.2f}"
+
+    return {"adjusted": adjusted, "locked": locked_count}
 
 
 # ═══════════════════════════════════════════════════════════════════

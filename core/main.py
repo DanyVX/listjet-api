@@ -65,8 +65,30 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--json", action="store_true",
                    help="Emit machine-readable JSON summary on stdout "
                         "(all progress goes to stderr)")
+    p.add_argument("--events", action="store_true",
+                   help="Emit @@EVT@@-prefixed JSON progress events on "
+                        "stderr as the pipeline runs (for the streaming "
+                        "web API). Implies --json semantics for stdout.")
     p.add_argument("--yes", action="store_true",
                    help="Skip confirmation prompt in interactive mode")
+    # ── Pricing modes (Automatic is the default; Manual takes explicit
+    #    per-item prices from the web UI's single-items queue) ──────────
+    p.add_argument("--pricing-mode", choices=["automatic", "manual"], default="automatic")
+    p.add_argument("--manual-prices", default="",
+                   help='JSON object string mapping item id -> price, e.g. '
+                        '\'{"233514110264": 24.99}\'')
+    p.add_argument("--bulk-adjust-pct", type=float, default=None,
+                   help="Apply a batch-wide % price change after per-item pricing, "
+                        "e.g. 10 for +10%%, -15 for -15%%")
+    p.add_argument("--round-99", action="store_true",
+                   help="Round every listing price down to the nearest .99")
+    p.add_argument("--price-floor", type=float, default=None,
+                   help="Clamp every listing price to at least this amount")
+    p.add_argument("--price-ceiling", type=float, default=None,
+                   help="Clamp every listing price to at most this amount")
+    p.add_argument("--locked-items", default="",
+                   help="Comma-separated item ids to exclude from bulk price "
+                        "adjustments (their price — manual or automatic — is left as-is)")
     return p.parse_args()
 
 
@@ -82,14 +104,29 @@ import search            # noqa: E402
 import dedupe            # noqa: E402
 import build             # noqa: E402
 import diagnose          # noqa: E402
+import validate          # noqa: E402
 from auth import EbayQuotaExhaustedError, EbayAuthError  # noqa: E402
 
-JSON_MODE = ARGS.json
+JSON_MODE = ARGS.json or ARGS.events
+EVENTS_MODE = ARGS.events
 
 
 def log(msg: str = "") -> None:
     """In --json mode, human output goes to stderr; stdout stays clean JSON."""
     print(msg, file=sys.stderr if JSON_MODE else sys.stdout)
+
+
+def emit(event_type: str, **fields) -> None:
+    """
+    Emit one structured progress event on stderr, prefixed so the streaming
+    web API (server.py) can pick it out of the human-readable log lines
+    around it. No-op unless --events was passed — the CLI and non-streaming
+    --json path never pay for this.
+    """
+    if not EVENTS_MODE:
+        return
+    payload = {"type": event_type, **fields}
+    print("@@EVT@@" + json.dumps(payload), file=sys.stderr, flush=True)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -146,19 +183,45 @@ def settings_from_args() -> dict:
     if min_p and max_p and min_p > max_p:
         min_p, max_p = max_p, min_p
 
+    manual_prices = {}
+    if (ARGS.manual_prices or "").strip():
+        try:
+            parsed = json.loads(ARGS.manual_prices)
+            if isinstance(parsed, dict):
+                manual_prices = {str(k): v for k, v in parsed.items()}
+        except (TypeError, ValueError):
+            errors.append("--manual-prices must be a JSON object string, e.g. '{\"12345\": 19.99}'")
+
+    if errors:
+        if JSON_MODE:
+            print(json.dumps({"status": "error", "errors": errors}))
+        else:
+            for e in errors:
+                log(f"  ERROR: {e}")
+        sys.exit(2)
+
+    locked_items = [x.strip() for x in (ARGS.locked_items or "").split(",") if x.strip()]
+
     return {
-        "keyword":    (ARGS.keyword or "").strip(),
-        "item_ids":   item_ids,
-        "min_price":  min_p,
-        "max_price":  max_p,
-        "condition":  None if ARGS.condition == "ANY" else ARGS.condition,
-        "quantity":   max(1, ARGS.quantity),
-        "max_items":  max(1, ARGS.max_items),
-        "location":   location.strip(),
-        "postal":     postal.strip(),
-        "dispatch":   ARGS.dispatch if ARGS.dispatch is not None
-                      else int(config.FIXED_DISPATCH_DAYS),
-        "account_id": (ARGS.account_id or "").strip(),
+        "keyword":         (ARGS.keyword or "").strip(),
+        "item_ids":        item_ids,
+        "min_price":       min_p,
+        "max_price":       max_p,
+        "condition":       None if ARGS.condition == "ANY" else ARGS.condition,
+        "quantity":        max(1, ARGS.quantity),
+        "max_items":       max(1, ARGS.max_items),
+        "location":        location.strip(),
+        "postal":          postal.strip(),
+        "dispatch":        ARGS.dispatch if ARGS.dispatch is not None
+                           else int(config.FIXED_DISPATCH_DAYS),
+        "account_id":      (ARGS.account_id or "").strip(),
+        "pricing_mode":    ARGS.pricing_mode,
+        "manual_prices":   manual_prices,
+        "bulk_adjust_pct": ARGS.bulk_adjust_pct,
+        "round_99":        bool(ARGS.round_99),
+        "min_price_floor": ARGS.price_floor,
+        "max_price_ceiling": ARGS.price_ceiling,
+        "locked_items":    locked_items,
     }
 
 
@@ -279,8 +342,11 @@ def settings_interactive() -> dict:
 # ─────────────────────────────────────────────────────────────────────
 
 def search_and_filter(settings: dict) -> list:
+    emit("stage", stage="searching", status="start",
+         label=f"Searching {config.SOURCE_SELLER or 'supplier'} for “{settings.get('keyword','')}”")
     summaries = search.search_items(settings)
     if not summaries:
+        emit("stage", stage="searching", status="done", found=0)
         return []
     dedupe.load()
     account_id = settings.get("account_id") or ""
@@ -299,6 +365,7 @@ def search_and_filter(settings: dict) -> list:
     if skipped:
         log(f"[main] {skipped} item(s) skipped (seen or excluded).")
     log(f"[main] {len(new_summaries)} new item(s) to process.\n")
+    emit("stage", stage="searching", status="done", found=len(new_summaries), skipped=skipped)
     return new_summaries
 
 
@@ -309,6 +376,7 @@ def items_from_ids(settings: dict) -> list:
     listed. fetch_and_build() then fetches full details per id exactly as
     it does for search results — no separate code path downstream.
     """
+    emit("stage", stage="searching", status="start", label="Checking your item numbers")
     dedupe.load()
     account_id = settings.get("account_id") or ""
     fresh, already_listed = [], 0
@@ -320,20 +388,26 @@ def items_from_ids(settings: dict) -> list:
     if already_listed:
         log(f"[main] {already_listed} item number(s) skipped — already listed previously.")
     log(f"[main] {len(fresh)} item number(s) to process.\n")
+    emit("stage", stage="searching", status="done", found=len(fresh), skipped=already_listed)
     return fresh
 
 
 def fetch_and_build(summaries: list, settings: dict) -> tuple[list, dict]:
     log(f"[main] Fetching details for {len(summaries)} item(s)...")
+    emit("stage", stage="generating", status="start", total=len(summaries))
     account_id = settings.get("account_id") or ""
     rows, skipped, low_confidence = [], 0, 0
     for idx, summary in enumerate(summaries, 1):
         seller_id = str(summary.get("legacyItemId") or summary.get("itemId") or "").strip()
         title_preview = (summary.get("title") or "")[:42]
+        emit("item", index=idx, total=len(summaries), item_id=seller_id,
+             title=title_preview, status="fetching")
         detail = search.fetch_detail(seller_id)
         if not detail or not detail.get("categoryId"):
             log(f"  {idx:<4} {title_preview:<44} [SKIP] no detail/categoryId")
             skipped += 1
+            emit("item", index=idx, total=len(summaries), item_id=seller_id,
+                 title=title_preview, status="skipped", reason="no detail returned by eBay")
             continue
 
         verdict = build.assess_confidence(summary, detail, settings)
@@ -343,6 +417,8 @@ def fetch_and_build(summaries: list, settings: dict) -> tuple[list, dict]:
             # Still mark it seen — re-fetching the same bad listing on every
             # future run wastes API quota for a result we already rejected.
             dedupe.mark_seen(seller_id, account_id=account_id, meta={"title": title_preview})
+            emit("item", index=idx, total=len(summaries), item_id=seller_id,
+                 title=title_preview, status="skipped", reason="; ".join(verdict["reasons"]))
             continue
 
         row = build.build_row(summary, detail, settings)
@@ -354,19 +430,26 @@ def fetch_and_build(summaries: list, settings: dict) -> tuple[list, dict]:
             "title": row.get("_title", ""),
             "our_price": row.get("_listing_price", 0.0),
         })
+        emit("item", index=idx, total=len(summaries), item_id=seller_id,
+             title=row.get("_title", title_preview), status="built",
+             price=row.get("_listing_price", 0.0), sku=row.get("CustomLabel", ""))
         time.sleep(0.3)
     if skipped:
         log(f"  [INFO] {skipped} item(s) skipped (no detail).")
     if low_confidence:
         log(f"  [INFO] {low_confidence} item(s) skipped (low confidence — no listing generated).")
     log(f"  {len(rows)} row(s) built.\n")
+    emit("stage", stage="generating", status="done", built=len(rows),
+         skipped_no_detail=skipped, skipped_low_confidence=low_confidence)
     return rows, {"skipped_no_detail": skipped, "skipped_low_confidence": low_confidence}
 
 
 def main() -> None:
     non_interactive = bool(ARGS.keyword or ARGS.item_ids)
     try:
+        emit("stage", stage="preparing", status="start")
         settings = settings_from_args() if non_interactive else settings_interactive()
+        emit("stage", stage="preparing", status="done")
 
         item_mode = bool(settings.get("item_ids"))
         new_summaries = items_from_ids(settings) if item_mode else search_and_filter(settings)
@@ -379,6 +462,7 @@ def main() -> None:
                 message = "No new items found (all seen or no results)."
             if JSON_MODE:
                 print(json.dumps({"status": "empty", "message": message}))
+                emit("complete", status="empty")
             else:
                 log(f"\n[main] {message}\n")
             sys.exit(0)
@@ -409,16 +493,32 @@ def main() -> None:
                 message = "No rows built."
             if JSON_MODE:
                 print(json.dumps({"status": "empty", "message": message}))
+                emit("complete", status="empty")
             else:
                 log(f"\n[main] {message}\n")
             sys.exit(0)
 
+        # ── Bulk pricing pass — applies on top of automatic/manual prices ──
+        emit("stage", stage="pricing", status="start")
+        pricing_summary = build.apply_bulk_pricing(rows, settings)
+        emit("stage", stage="pricing", status="done", **pricing_summary)
+
+        # ── Validation — runs before the CSV is finalised so the score in
+        #    the JSON result reflects exactly what gets written to disk ──
+        emit("stage", stage="validating", status="start")
+        validation = validate.run(rows, settings)
+        emit("stage", stage="validating", status="done",
+             score=validation["score"], critical=validation["critical_count"],
+             warnings=validation["warning_count"])
+
+        emit("stage", stage="finalizing", status="start")
         ebay_path, tracking_path = build.save_both(rows, settings)
         if ebay_path:
             log(f"\n[main] Running diagnostic on {ebay_path}...")
             # In JSON mode, capture diagnostics quietly
             diagnose.diagnose_csv(ebay_path)
         dedupe.update_stats()
+        emit("stage", stage="finalizing", status="done")
 
         if JSON_MODE:
             print(json.dumps({
@@ -429,7 +529,24 @@ def main() -> None:
                 "total_value": round(sum(r.get("_listing_price", 0) for r in rows), 2),
                 "keyword": settings["keyword"] or "direct item numbers",
                 "supplier": config.SOURCE_SELLER or "multiple sellers",
+                "validation": validation,
+                "pricing_summary": pricing_summary,
+                "listings": [
+                    {
+                        "row": i + 1,
+                        "item_id": r.get("_seller_item_id", ""),
+                        "sku": r.get("CustomLabel", ""),
+                        "title": r.get("_title", r.get("Title", "")),
+                        "price": r.get("_listing_price", 0.0),
+                        "price_source": r.get("_price_source", "automatic"),
+                        "source_price": r.get("_source_price", 0.0),
+                        "category": r.get("Category", ""),
+                        "image": (r.get("PicURL", "").split("|") or [""])[0],
+                    }
+                    for i, r in enumerate(rows)
+                ],
             }))
+            emit("complete", status="success")
         else:
             log(f"""
 {'='*62}
@@ -449,6 +566,7 @@ def main() -> None:
     except EbayQuotaExhaustedError as exc:
         if JSON_MODE:
             print(json.dumps({"status": "quota_exhausted", "errors": [str(exc)]}))
+            emit("complete", status="quota_exhausted")
             sys.exit(1)
         raise
     except EbayAuthError as exc:
@@ -457,11 +575,13 @@ def main() -> None:
         # "try again shortly" rather than "fix your search".
         if JSON_MODE:
             print(json.dumps({"status": "auth_error", "errors": [str(exc)]}))
+            emit("complete", status="auth_error")
             sys.exit(1)
         raise
     except Exception as exc:  # surfaced legibly for the web backend
         if JSON_MODE:
             print(json.dumps({"status": "error", "errors": [str(exc)]}))
+            emit("complete", status="error")
             sys.exit(1)
         raise
 
