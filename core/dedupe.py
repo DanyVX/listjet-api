@@ -26,7 +26,7 @@ Why SQLite instead of seen_items.json
 Schema
 ------
   seen_items table:
-    seller_item_id  TEXT  PRIMARY KEY   — carpartswholesale item ID (upper-cased)
+    seller_item_id  TEXT  PRIMARY KEY   — supplier item ID (upper-cased)
     first_seen      TEXT  NOT NULL      — UTC timestamp, ISO-8601
     sku             TEXT  DEFAULT ''    — CustomLabel written into the CSV
     title           TEXT  DEFAULT ''    — listing title (truncated to 120 chars)

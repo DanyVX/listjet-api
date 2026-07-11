@@ -29,6 +29,20 @@ USAGE
 
 import re
 
+try:
+    import config as _config
+except ImportError:
+    # describe.py is importable standalone (docs example usage) — treat
+    # that as general-eBay mode.
+    _config = None
+
+
+def _auto_parts_mode() -> bool:
+    """Fitment/compatibility extraction is automotive-only vocabulary —
+    it's gated on the user's explicit eBay Motors site selection, same as
+    the search filters (see search._auto_parts_mode)."""
+    return getattr(_config, "SITE_ID", "US") == "eBayMotors"
+
 
 # ═══════════════════════════════════════════════════════════════════
 #  PART-TYPE KNOWLEDGE BASE
@@ -299,25 +313,29 @@ _PART_PROFILES = {
     },
 }
 
-# Default profile used when no keyword match is found
+# Default profile used when no keyword match is found. The keyed profiles
+# above are all automotive because that's the launch niche's vocabulary —
+# but the tool works against ANY eBay seller now, so the fallback must not
+# mention vehicles, OEM fitment, or installation: it has to read naturally
+# under a phone case, a yoga mat, or a bumper cover alike.
 _DEFAULT_PROFILE = {
     "overview": (
-        "Restore your vehicle to factory condition with this direct replacement part. "
-        "Designed to fit and function exactly like the original equipment component, "
-        "it installs without modification and meets or exceeds OEM quality standards. "
-        "Every unit is inspected before shipping to ensure correct fitment and reliable performance."
+        "A quality product, carefully sourced and checked before listing. "
+        "Exactly what's shown in the photos and described in the specifications — "
+        "reviewed for accuracy so what arrives matches what you ordered. "
+        "Packed securely and shipped promptly after payment."
     ),
     "cards": [
-        ("🛠️", "Direct Replacement",  "Fits and functions exactly like the original equipment part for a hassle-free repair."),
-        ("⚙️", "OEM-Grade Quality",    "Manufactured to meet or exceed original equipment quality and performance standards."),
-        ("✅", "Quality Inspected",     "Every unit checked before shipping to ensure correct fitment and reliable operation."),
+        ("🛠️", "As Described",       "Photos and specifications reviewed for accuracy before listing."),
+        ("⚙️", "Quality Sourced",     "Selected from reliable stock and checked before dispatch."),
+        ("✅", "Fast Dispatch",        "Packed securely and shipped promptly after payment clears."),
     ],
     "bullets": [
-        ("Direct OEM Fit",           "Engineered to match factory dimensions and mounting points exactly."),
-        ("Meets OEM Standards",      "Quality and performance that meets or exceeds original equipment specification."),
-        ("No Modification Needed",   "Bolt-on or plug-in replacement — installs with existing hardware."),
-        ("Reliable Performance",     "Built for long-term dependable operation in real-world driving conditions."),
-        ("Quality Inspected",        "Fitment and function verified on every unit before leaving the warehouse."),
+        ("Accurate Listing",        "The item you receive matches the photos and specifications shown."),
+        ("Checked Before Shipping", "Condition and completeness verified before dispatch."),
+        ("Secure Packaging",        "Packed to arrive in the condition described."),
+        ("Prompt Handling",         "Orders ship within the stated handling time."),
+        ("Buyer Support",           "Questions answered quickly — message any time before or after purchase."),
     ],
 }
 
@@ -350,7 +368,14 @@ def _extract_compatibility(title: str, brand: str, specifics: dict) -> str:
     Build the compatibility line shown under the listing title.
     Tries to extract year range and model from the title first,
     then falls back to brand + specifics.
+
+    Returns "" outside auto-parts mode: the model-guessing heuristic below
+    assumes vehicle titles ("2006-2007 Honda Accord ...") and misfires on
+    generic products — e.g. brand "Anker" followed by product words would
+    read as a vehicle model and produce "Fits: Anker Wireless Charger".
     """
+    if not _auto_parts_mode():
+        return ""
     # Try to pull year range from title e.g. "2006-2007 Honda Accord"
     year_match = re.search(r"((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})", title)
     year_str   = f"{year_match.group(1)}-{year_match.group(2)}" if year_match else ""
@@ -377,13 +402,17 @@ def _extract_compatibility(title: str, brand: str, specifics: dict) -> str:
     if model_str:
         parts.append(model_str)
 
-    compat = " ".join(parts) if parts else (brand or "Specified vehicles")
+    # A compatibility line only means something when actual fitment data
+    # was extracted (a year range or a model). Brand alone is not fitment —
+    # "Fits: Anker" under a wireless charger is nonsense — so return ""
+    # and let the caller omit the line entirely.
+    compat = " ".join(parts) if (year_str or model_str) else ""
 
     # Add any fitment-related specifics
     fitment_keys = ["Fitment Type", "fitment type", "Placement on Vehicle", "placement on vehicle"]
     for k in fitment_keys:
         v = specifics.get(k, "")
-        if v and "specific" in v.lower():
+        if compat and v and "specific" in v.lower():
             compat += " (Specific fitment — please verify your model)"
             break
 
@@ -429,13 +458,20 @@ def _build_tech_table_v2(specifics: dict) -> str:
             count += 1
 
     if not rows_html:
-        rows_html = _row("Fitment Type", "Direct Replacement", last=True)
+        # Neutral filler for items whose source listing carried no
+        # specifics at all — must read correctly for any product type.
+        rows_html = _row("Availability", "In stock, ready to ship", last=True)
 
     return rows_html
 
 
 def _build_interchange(specifics: dict, brand: str, compat: str) -> str:
-    """Build the compatibility & interchange box content."""
+    """Build the compatibility & interchange box content.
+
+    Returns "" when there's nothing meaningful to show (no part numbers,
+    no extracted fitment) — the caller then omits the whole box, which is
+    the normal case for non-automotive products.
+    """
     lines = []
 
     model_keys = ["Model Number", "Manufacturer Part Number", "OE/OEM Part Number", "Part Number"]
@@ -445,7 +481,8 @@ def _build_interchange(specifics: dict, brand: str, compat: str) -> str:
             lines.append(f"<strong>{k}:</strong> {v}")
             break
 
-    lines.append(f"<strong>Fits:</strong> {compat}")
+    if compat:
+        lines.append(f"<strong>Fits:</strong> {compat}")
 
     interchange_keys = ["Interchange Part Number", "Other Part Number"]
     for k in interchange_keys:
@@ -556,6 +593,21 @@ def build_description(
         for i, (heading, text) in enumerate(bullets)
     )
 
+    # Sections that only make sense when the source data actually provides
+    # them (auto-parts fitment, part numbers). Omitted entirely — not shown
+    # with filler text — for generic products.
+    fits_line = (
+        f'<p style="margin:8px 0 0; font-size:13.5px; color:#64748b;">Fits: {compat}</p>'
+        if compat else ""
+    )
+    interchange_box = (
+        f"""<div style="margin-top:26px; background:#f8fafc; border:1px solid #edf1f5; border-radius:10px; padding:16px 18px;">
+      <p style="margin:0 0 8px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#0f766e;">Compatibility &amp; Interchange</p>
+      <p style="margin:0; font-size:12.5px; color:#475569; font-family:'SFMono-Regular', Consolas, 'Courier New', monospace; line-height:1.6;">{interchange}</p>
+    </div>"""
+        if interchange else ""
+    )
+
     html = f"""<div style="font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 820px; margin: auto; color: #334155; background:#ffffff; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
 
   <div style="height:6px; background: linear-gradient(90deg, #0f766e 0%, #14b8a6 50%, #0f766e 100%);"></div>
@@ -563,7 +615,7 @@ def build_description(
   <div style="padding: 28px 30px 20px;">
     <p style="margin:0 0 6px; font-size:11px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; color:#0f766e;">Product Listing</p>
     <h1 style="margin:0; font-size:22px; line-height:1.35; color:#0f172a; font-weight:800;">{title}</h1>
-    <p style="margin:8px 0 0; font-size:13.5px; color:#64748b;">Fits: {compat}</p>
+    {fits_line}
     <div style="margin-top:16px;">{chips_html}</div>
   </div>
 
@@ -592,10 +644,7 @@ def build_description(
       </div>
     </div>
 
-    <div style="margin-top:26px; background:#f8fafc; border:1px solid #edf1f5; border-radius:10px; padding:16px 18px;">
-      <p style="margin:0 0 8px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#0f766e;">Compatibility &amp; Interchange</p>
-      <p style="margin:0; font-size:12.5px; color:#475569; font-family:'SFMono-Regular', Consolas, 'Courier New', monospace; line-height:1.6;">{interchange}</p>
-    </div>
+    {interchange_box}
 
     <div style="margin-top:26px;">
       <p style="margin:0 0 4px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#94a3b8; border-bottom:1px solid #edf1f5; padding-bottom:8px;">Key Points</p>

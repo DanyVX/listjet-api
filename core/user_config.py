@@ -99,6 +99,11 @@ DEFAULTS: dict = {
         "dir_tracking": "output/tracking",   # your own pre-listing tracker
         "tracking_columns": ["#", "SKU", "STATUS", "ITEM TITLE",
                              "Seller Item ID", "eBay Item #"],
+        # SKU = <sku_prefix><supplier legacyItemId>. Historically hardcoded
+        # to "CPW-" (the original carpartswholesale deployment) — override
+        # this if you're migrating an existing store that already has
+        # CPW-prefixed SKUs live on eBay.
+        "sku_prefix": "LJ-",
     },
 
     "google_sheets": {

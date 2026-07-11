@@ -43,16 +43,19 @@ DEFAULT_CONFIG = {
     "ebay_fee_rate":     0.1325,
 
     # Promoted Listings Standard ad rate (you set this in eBay Seller Hub).
-    # Typical competitive rate for auto parts: 3–5%.
-    "ad_rate":           0.03,
+    # Default 0 — pass your real rate via the config dict if you run ads.
+    "ad_rate":           0.00,
 
-    # Liberis revenue-based financing repayment rate.
-    # Liberis deducts 20% from every eBay payout until the advance is repaid.
-    "liberis_rate":      0.20,
+    # Extra per-payout deduction, e.g. revenue-based financing repayment.
+    # (Named liberis_rate for historical reasons — the original deployment
+    # repaid a Liberis advance at 20%. That was one seller's personal cost;
+    # it must never be a default applied to everyone.)
+    "liberis_rate":      0.00,
 
-    # Sales tax you pay to carpartswholesale when placing the order.
-    # Max rate across US states is ~10%. Use 10% to be safe.
-    "tax_rate":          0.10,
+    # Sales tax you pay your supplier when placing the order, as a rate on
+    # the supplier price. Default 0 — set your real rate via the config
+    # dict (e.g. 0.07 for 7%).
+    "tax_rate":          0.00,
 
     # Your target NET profit margin on the listing price.
     # E.g. 0.15 = you keep 15 cents of every dollar sold (after all fees).
@@ -83,7 +86,7 @@ def calculate(supplier_price: float, config: dict = None) -> dict:
     Parameters
     ----------
     supplier_price : float
-        The price you pay the supplier (carpartswholesale) before tax.
+        The price you pay the supplier before tax.
     config : dict, optional
         Override any keys from DEFAULT_CONFIG. Missing keys use defaults.
 

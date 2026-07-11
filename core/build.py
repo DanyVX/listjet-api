@@ -176,8 +176,14 @@ def _extract_model(source: str, brand: str) -> str:
         bare = re.sub(r'[^A-Za-z0-9\-]', '', raw_word).lower()
         if not bare or bare in _MODEL_STOP_WORDS or re.fullmatch(r'(19|20)\d{2}', bare):
             break
-        words.append(raw_word.strip(",."))
-    return " ".join(words)[:24]
+        candidate = words + [raw_word.strip(",.")]
+        # Cap length on a WORD boundary — a character slice would emit
+        # fragments like "Pick" from "Pickguard" that then survive
+        # dedup against the full word.
+        if len(" ".join(candidate)) > 24:
+            break
+        words = candidate
+    return " ".join(words)
 
 
 def _extract_attribute(source: str, specifics: dict) -> str:
@@ -226,21 +232,62 @@ def _fit_to_limit(title: str, limit: int = 80) -> str:
     return truncated.rstrip(",").strip()
 
 
+def _enrich_with_source_words(title: str, source: str, limit: int = 80) -> str:
+    """
+    Append distinguishing words from the supplier's title that the composed
+    title doesn't already carry (specs like "10W", colours, sizes, model
+    codes), up to the length limit.
+
+    This is what keeps the generator supplier-agnostic: auto-parts titles
+    get their specificity from the Year/Brand/Model slots, but a generic
+    product ("wireless charger", "yoga mat") has none of those — without
+    this step every item in a batch would collapse to the bare keyword and
+    an identical title.
+    """
+    have = {w.lower().strip(".,") for w in title.split()}
+    for raw_word in source.split():
+        word = raw_word.strip(".,")
+        bare = word.lower()
+        if not bare or bare in have:
+            continue
+        if _TITLE_NOISE_RE.fullmatch(word):
+            continue
+        # Skip pure-punctuation leftovers and single letters
+        if not re.search(r"[a-z0-9]", bare) or len(bare) < 2:
+            continue
+        candidate = f"{title} {word}"
+        if len(candidate) > limit:
+            break
+        title = candidate
+        have.add(bare)
+    return title
+
+
 def generate_seo_title(raw_title: str, keyword: str, brand: str, specifics: dict) -> str:
     """
     Build a new, search-optimised title from extracted attributes rather
-    than lightly rewording the supplier's own title.
+    than lightly rewording the supplier's own title. Works for any
+    supplier/niche — nothing here assumes auto parts.
 
-    Field order (Year -> Brand -> Model -> Part type -> Position ->
-    Attribute) matches how buyers actually search auto parts and how
-    eBay's own title guidance ranks specificity. Every word is
-    deduplicated case-insensitively and the result never exceeds eBay's
-    80-character title limit, truncating on a word boundary if needed.
+    Field order (Year -> Brand -> Model -> Product type -> Position ->
+    Attribute) front-loads the terms buyers search first; slots that don't
+    apply to the item (no year, no vehicle position, ...) simply drop out.
+    The result is then enriched with any distinguishing words from the
+    supplier's title that didn't make it in — sizes, wattages, colours,
+    part codes — so generic products keep their specificity instead of
+    collapsing to the bare search keyword. Every word is deduplicated
+    case-insensitively and the result never exceeds eBay's 80-character
+    title limit, truncating on a word boundary if needed.
     """
     source = _clean_title_source(raw_title)
 
     year      = _extract_year(source)
-    position  = _extract_position(source)
+    # Position words are translated into vehicle terms ("left" -> "Driver
+    # Side"), which is wrong for anything that isn't a car part (e.g. a
+    # left-handed golf club) — only used when the eBay Motors site is
+    # selected. Generic products keep their own position words via the
+    # source-word enrichment below instead.
+    position  = _extract_position(source) if getattr(config, "SITE_ID", "US") == "eBayMotors" else ""
     model     = _extract_model(source, brand)
     attribute = _extract_attribute(source, specifics)
 
@@ -258,6 +305,8 @@ def generate_seo_title(raw_title: str, keyword: str, brand: str, specifics: dict
 
     if not title:
         title = _title_case_words(source) or "Replacement Part"
+
+    title = _enrich_with_source_words(title, source)
 
     return _fit_to_limit(title)
 
@@ -428,6 +477,35 @@ def _ensure_dirs():
         os.makedirs(d, exist_ok=True)
 
 
+def _pricing_config() -> dict:
+    """
+    Map the user's configured pricing settings (config.json / web form ->
+    config.py globals) onto pricing.calculate()'s parameter names.
+
+    Without this, calculate() falls back to its DEFAULT_CONFIG — the
+    original single-supplier deployment's personal fee stack (20% Liberis
+    financing cut, 10% sales tax, 3% ads) — silently ignoring whatever the
+    customer set in their pricing panel and never matching the price
+    preview the web UI shows them.
+
+    Both formulas solve P = (cost_basis + flat_offset) / (1 - fee_stack),
+    they just name things differently:
+      source_buffer (multiplier, 1.05 = +5%)  ->  tax_rate (additive, 0.05)
+      price_offset  (flat $ on cost basis)    ->  ebay_fixed_fee
+      marketplace_fee / ad_rate / other_deduction / target_profit
+                                              ->  ebay_fee_rate / ad_rate /
+                                                  liberis_rate / target_margin
+    """
+    return {
+        "ebay_fee_rate": float(getattr(config, "EBAY_FEE", 0.1325)),
+        "ad_rate":       float(getattr(config, "AD_RATE", 0.0)),
+        "liberis_rate":  float(getattr(config, "LIBERIS", 0.0)),
+        "target_margin": float(getattr(config, "TARGET_PROFIT", 0.15)),
+        "tax_rate":      max(0.0, float(getattr(config, "SALES_TAX_BUFFER", 1.0)) - 1.0),
+        "ebay_fixed_fee": float(getattr(config, "PRICE_OFFSET", 0.30)),
+    }
+
+
 def _source_price(summary: dict, detail: Optional[dict]) -> float:
     """Return the supplier's listed price, preferring the full detail record."""
     if detail and detail.get("price"):
@@ -501,7 +579,7 @@ def assess_confidence(summary: dict, detail: Optional[dict], settings: dict) -> 
                 reasons.append(f"title contains excluded term '{hit}' (likely a sub-part/accessory)")
 
     if price > 0:
-        price_result = pricing.calculate(price)
+        price_result = pricing.calculate(price, _pricing_config())
         if not price_result["viable"]:
             reasons.append(f"price not viable: {price_result['reason']}")
 
@@ -559,15 +637,17 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
         or ""
     ).strip()
 
-    # ── Custom Label (our SKU) — always CPW-{legacyItemId} so merge.py works ──
+    # ── Custom Label (our SKU) — {SKU_PREFIX}{legacyItemId} so merge.py works ──
     # legacyItemId is the 12-digit seller item ID e.g. 233514110264
-    # Never use part number or short itemId here — it breaks merge.py and dedupe
+    # Never use part number or short itemId here — it breaks merge.py and dedupe.
+    # The prefix is config-driven (output.sku_prefix, default "LJ-"); it was
+    # hardcoded to "CPW-" when the tool only served carpartswholesale.
     legacy_id = str(summary.get("legacyItemId") or "").strip()
     if not legacy_id:
         legacy_id = str(detail.get("legacyItemId") or "") .strip() if detail else ""
     if not legacy_id:
         legacy_id = seller_item_id   # last resort fallback
-    custom_label = f"CPW-{legacy_id}"
+    custom_label = f"{getattr(config, 'SKU_PREFIX', 'LJ-')}{legacy_id}"
 
     # ── Category ─────────────────────────────────────────────────────
     # Priority: keyword map first (verified leaf IDs confirmed by eBay),
@@ -590,7 +670,7 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     # ── Pricing via pricing.py ───────────────────────────────────────
     source_price = _source_price(summary, detail)
 
-    price_result = pricing.calculate(source_price) if source_price > 0 else None
+    price_result = pricing.calculate(source_price, _pricing_config()) if source_price > 0 else None
     if price_result and price_result["viable"]:
         listing_price = price_result["listing_price"]
     else:
