@@ -9,11 +9,16 @@ shipping policy, your categories — all in one config file.
 ## What it does
 
 1. **Searches** a supplier's eBay inventory via the official Browse API
-2. **Deduplicates** against everything you've ever processed (SQLite registry)
-3. **Prices** every item with your margin formula (fees, ads, profit target)
-4. **Builds** clean titles and descriptions automatically
-5. **Exports** two CSVs: an eBay bulk-upload file + your own tracking sheet
-6. **Self-checks** the output for common upload errors before you waste a run
+2. **Scores confidence** on every match and skips anything with a missing
+   price, missing images, or a weak keyword match — no listing is better
+   than a wrong one
+3. **Deduplicates** against everything you've ever processed (SQLite
+   registry, scoped per `--account-id` in multi-tenant deployments)
+4. **Prices** every item with your margin formula (fees, ads, profit target)
+5. **Generates** fresh, SEO-optimised titles and descriptions — not a
+   reformatting of the supplier's own listing text
+6. **Exports** two CSVs: an eBay bulk-upload file + your own tracking sheet
+7. **Self-checks** the output for common upload errors before you waste a run
 
 ## Quick start
 
@@ -50,6 +55,7 @@ python core/main.py \
   --postal 33101                 # ZIP
   --config path/to/config.json   # use a specific config
   --output-dir /path/out         # write CSVs somewhere else
+  --account-id my-store-1        # scope the dedupe registry (multi-tenant deployments)
   --json                         # machine-readable summary (for scripts)
 ```
 
@@ -108,3 +114,10 @@ uvicorn server:app --host 0.0.0.0 --port 8000
 
 Endpoints: `GET /health`, `POST /generate` (JSON body, `X-API-Key` header).
 One-click deploy on Render: repo includes `render.yaml`.
+
+`POST /generate` accepts an optional `account_id` field — pass your
+end-customer's id here in a multi-tenant deployment so the dedupe registry
+(and the one-generation-at-a-time guard) are scoped per customer instead of
+globally. `LISTJET_MAX_CONCURRENT` (default `4`) caps how many pipeline
+subprocesses run at once; requests beyond that fail fast with a 503
+instead of queueing invisibly.

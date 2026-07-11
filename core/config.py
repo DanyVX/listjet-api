@@ -114,6 +114,7 @@ def _apply() -> None:
     g["MARKETPLACE_ID"] = get("store.marketplace", "EBAY_US")
     g["SELLER_COUNTRY"] = get("store.country", "US")
     _site               = get("store.site_id", "US")
+    g["SITE_ID"]        = _site
     _currency           = get("store.currency", "USD")
     g["STORE_NAME"]     = get("store.name", "My eBay Store")
 
@@ -151,6 +152,7 @@ def _apply() -> None:
     # Output locations
     g["DIR_UPLOADS_NAME"]  = get("output.dir_uploads", "output/uploads")
     g["DIR_TRACKING_NAME"] = get("output.dir_tracking", "output/tracking")
+    g["SKU_PREFIX"]        = str(get("output.sku_prefix", "LJ-"))
     g["TRACKING_COLS"]     = list(get("output.tracking_columns",
                                       ["#", "SKU", "STATUS", "ITEM TITLE",
                                        "Seller Item ID", "eBay Item #"]))

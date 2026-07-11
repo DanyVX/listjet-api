@@ -495,9 +495,25 @@ _TITLE_BLOCKLIST: dict = {
 _SORT_ORDERS = ["price", "-price", "newlyListed", "endingSoonest"]
 
 
+def _auto_parts_mode() -> bool:
+    """
+    True only when the user has explicitly selected the eBay Motors site.
+
+    The synonym and blocklist maps above are pure auto-parts vocabulary,
+    but their keys are generic English words. Applied blindly, they poison
+    every other niche: a guitar seller searching "fender" would get
+    "truck fender"/"primed fender" synonym expansion and lose every title
+    containing "guard" (pickguards), "mirror", or "kit"; "door" hits door
+    mats, "brake" hits bicycle brakes. The user's site choice is an
+    explicit statement of niche, so it gates these filters.
+    """
+    return getattr(config, "SITE_ID", "US") == "eBayMotors"
+
+
 def _get_blocked_words(keyword: str) -> list:
     """
-    Return the blocklist for a keyword using two-step lookup:
+    Return the blocklist for a keyword using two-step lookup (only in
+    auto-parts mode — see _auto_parts_mode; empty list otherwise):
 
     1. Exact match  — "headlight assembly" hits its own key if one exists.
     2. Root fallback — if no exact key, find the first blocklist key whose
@@ -506,6 +522,9 @@ def _get_blocked_words(keyword: str) -> list:
        e.g. "front bumper cover" -> "bumper" list.
        e.g. "grille assembly"    -> "grille" list.
     """
+    if not _auto_parts_mode():
+        return []
+
     kw = keyword.strip().lower()
 
     if kw in _TITLE_BLOCKLIST:
@@ -525,12 +544,13 @@ def _expand_keywords(keyword: str) -> list:
 
     Index 0 is always the exact keyword — the only query used unless eBay
     runs out of results for it. Synonyms are appended after so search_items
-    can fall back to them, but they are never used upfront.
+    can fall back to them, but they are never used upfront. The synonym map
+    is auto-parts vocabulary, so it only applies in auto-parts mode.
     """
     kw = keyword.strip().lower()
     queries = [keyword]  # exact keyword always first and preferred
 
-    if kw in _KEYWORD_SYNONYMS:
+    if _auto_parts_mode() and kw in _KEYWORD_SYNONYMS:
         queries.extend(_KEYWORD_SYNONYMS[kw])
 
     return queries

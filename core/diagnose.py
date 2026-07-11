@@ -14,7 +14,7 @@ Or import and call:
 Checks performed
 ----------------
   ✓ Header row encoding (BOM, quoted vs unquoted)
-  ✓ SiteID in ACTION column (must be eBayMotors for auto parts)
+  ✓ SiteID in ACTION column (US or eBayMotors, both valid — config-driven)
   ✓ Line endings (CRLF required by eBay)
   ✓ Category column (empty / known parent IDs → ErrorCode 107)
   ✓ ConditionID (missing for Motors cats → ErrorCode 21916884)
@@ -103,14 +103,20 @@ def diagnose_csv(path: str) -> bool:
     lines  = text.splitlines()
     header = lines[0] if lines else ""
 
+    # SiteID is config-driven now (store.site_id): "US" for general eBay,
+    # "eBayMotors" for auto parts. Both are valid — which one is correct
+    # depends on the seller's niche, which this checker can't know. It
+    # used to hard-FAIL SiteID=US back when the tool only produced auto
+    # parts uploads; that would wrongly reject every general-eBay CSV.
     if header.startswith('"'):
         issues.append("Header row is QUOTED — must be unquoted.")
         print("  [FAIL] Header row is QUOTED — must be unquoted.")
     elif "Action(SiteID=eBayMotors" in header:
-        print("  [OK]   Header has correct SiteID=eBayMotors ✓")
+        print("  [OK]   SiteID=eBayMotors (auto parts site) ✓")
+        print("         If these are NOT auto parts, set store.site_id to \"US\" in config.")
     elif "Action(SiteID=US" in header:
-        issues.append("SiteID=US — auto parts require SiteID=eBayMotors.")
-        print("  [FAIL] SiteID=US — auto parts require SiteID=eBayMotors.")
+        print("  [OK]   SiteID=US (general eBay) ✓")
+        print("         If these are auto parts, set store.site_id to \"eBayMotors\" in config.")
     elif header.startswith("Action"):
         print("  [WARN] Header has plain 'Action' — some accounts reject this.")
     else:
@@ -202,16 +208,22 @@ def diagnose_csv(path: str) -> bool:
         print("  [FAIL] No shipping columns found at all → ErrorCode 37")
 
     # ── Returns policy check (ErrorCode 21920443) ─────────────────────
-    print(f"\n  Returns policy check (ErrorCode 21920443 — P&A Seller-paid):")
+    # Buyer-paid returns are only rejected on eBay Motors P&A listings —
+    # they're perfectly valid on general eBay, so this is a hard FAIL only
+    # when the header says SiteID=eBayMotors and a heads-up otherwise.
+    is_motors = "Action(SiteID=eBayMotors" in header
+    print(f"\n  Returns policy check (ErrorCode 21920443 — Motors P&A Seller-paid):")
     ret_payer_col = next(
         (c for c in cols if c.lower() == "shippingcostpaidbyoption"), None
     )
     if ret_payer_col:
         for i, row in enumerate(rows, 2):
             val = (row.get(ret_payer_col) or "").strip().strip('"')
-            if val.lower() == "buyer":
-                issues.append(f"Row {i}: ShippingCostPaidByOption=Buyer — P&A requires Seller.")
+            if val.lower() == "buyer" and is_motors:
+                issues.append(f"Row {i}: ShippingCostPaidByOption=Buyer — Motors P&A requires Seller.")
                 print(f"  [FAIL] Row {i}: ShippingCostPaidByOption=Buyer → ErrorCode 21920443")
+            elif val.lower() == "buyer":
+                print(f"  [OK]   Row {i}: ShippingCostPaidByOption = Buyer (valid on general eBay)")
             elif val:
                 print(f"  [OK]   Row {i}: ShippingCostPaidByOption = {val}")
     else:

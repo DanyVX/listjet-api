@@ -94,8 +94,8 @@ def migrate() -> None:
         cur = con.execute(
             """
             INSERT OR IGNORE INTO seen_items
-                (seller_item_id, first_seen, sku, title, our_price, ebay_item_num)
-            VALUES (?, ?, ?, ?, ?, ?)
+                (account_id, seller_item_id, first_seen, sku, title, our_price, ebay_item_num)
+            VALUES ('', ?, ?, ?, ?, ?, ?)
             """,
             (key, first_seen, sku, title, our_price, ebay_item_num),
         )
@@ -163,12 +163,14 @@ def _open_db() -> sqlite3.Connection:
 def _ensure_schema(con: sqlite3.Connection) -> None:
     con.executescript("""
         CREATE TABLE IF NOT EXISTS seen_items (
-            seller_item_id  TEXT PRIMARY KEY,
+            account_id      TEXT NOT NULL DEFAULT '',
+            seller_item_id  TEXT NOT NULL,
             first_seen      TEXT NOT NULL,
             sku             TEXT NOT NULL DEFAULT '',
             title           TEXT NOT NULL DEFAULT '',
             our_price       REAL NOT NULL DEFAULT 0.0,
-            ebay_item_num   TEXT NOT NULL DEFAULT ''
+            ebay_item_num   TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (account_id, seller_item_id)
         );
 
         CREATE TABLE IF NOT EXISTS runs (

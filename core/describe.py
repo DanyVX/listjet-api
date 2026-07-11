@@ -1,28 +1,47 @@
 """
-describe.py — Listing description generator for ebay_lister_v6
+describe.py — Listing description generator
 ===============================================================
-Generates every listing description in Swyft's exact HTML template:
-  - Dark navy header with gold title and compatibility line
-  - Product Overview (left) + Technical Data table (right)
-  - "Why Choose This Part?" 3-card grid
-  - Compatibility & Interchange box
-  - Key Performance Highlights (dark navy bullet list)
-  - Footer bar
+Generates a clean, light, single-column eBay listing description:
+  - Slim accent bar + left-aligned title, no dark gradient banner
+  - Condition / brand / position shown as small pill "fact chips"
+  - Overview (left) + Specifications table (right)
+  - "What's Included" — two-column checklist (no card grid)
+  - Compatibility & Interchange — bordered fact box
+  - Key Points — numbered list (no dark highlight block)
+  - Minimal footer strip
+
+Only inline styles and basic tags are used (div/table/p/span/strong),
+matching what eBay's listing description field actually renders — no
+external CSS, JS, iframes, or forms.
 
 USAGE
 -----
   from describe import build_description
 
   html = build_description(
-      title       = "Bumper Cover For 2006-2007 Honda Accord Sedan Primed Rear",
+      title       = "2006-2007 Honda Accord Bumper Cover Front Primed",
       brand       = "Honda",
       specifics   = {"Fitment Type": "Direct Replacement", "Material": "Plastic", "Model Number": "HO1100233C"},
       condition   = "New",
-      position    = None,   # e.g. "Rear" — optional, shown in navy badge if present
+      position    = None,   # e.g. "Rear" — optional, shown as a fact chip if present
   )
 """
 
 import re
+
+try:
+    import config as _config
+except ImportError:
+    # describe.py is importable standalone (docs example usage) — treat
+    # that as general-eBay mode.
+    _config = None
+
+
+def _auto_parts_mode() -> bool:
+    """Fitment/compatibility extraction is automotive-only vocabulary —
+    it's gated on the user's explicit eBay Motors site selection, same as
+    the search filters (see search._auto_parts_mode)."""
+    return getattr(_config, "SITE_ID", "US") == "eBayMotors"
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -294,25 +313,29 @@ _PART_PROFILES = {
     },
 }
 
-# Default profile used when no keyword match is found
+# Default profile used when no keyword match is found. The keyed profiles
+# above are all automotive because that's the launch niche's vocabulary —
+# but the tool works against ANY eBay seller now, so the fallback must not
+# mention vehicles, OEM fitment, or installation: it has to read naturally
+# under a phone case, a yoga mat, or a bumper cover alike.
 _DEFAULT_PROFILE = {
     "overview": (
-        "Restore your vehicle to factory condition with this direct replacement part. "
-        "Designed to fit and function exactly like the original equipment component, "
-        "it installs without modification and meets or exceeds OEM quality standards. "
-        "Every unit is inspected before shipping to ensure correct fitment and reliable performance."
+        "A quality product, carefully sourced and checked before listing. "
+        "Exactly what's shown in the photos and described in the specifications — "
+        "reviewed for accuracy so what arrives matches what you ordered. "
+        "Packed securely and shipped promptly after payment."
     ),
     "cards": [
-        ("🛠️", "Direct Replacement",  "Fits and functions exactly like the original equipment part for a hassle-free repair."),
-        ("⚙️", "OEM-Grade Quality",    "Manufactured to meet or exceed original equipment quality and performance standards."),
-        ("✅", "Quality Inspected",     "Every unit checked before shipping to ensure correct fitment and reliable operation."),
+        ("🛠️", "As Described",       "Photos and specifications reviewed for accuracy before listing."),
+        ("⚙️", "Quality Sourced",     "Selected from reliable stock and checked before dispatch."),
+        ("✅", "Fast Dispatch",        "Packed securely and shipped promptly after payment clears."),
     ],
     "bullets": [
-        ("Direct OEM Fit",           "Engineered to match factory dimensions and mounting points exactly."),
-        ("Meets OEM Standards",      "Quality and performance that meets or exceeds original equipment specification."),
-        ("No Modification Needed",   "Bolt-on or plug-in replacement — installs with existing hardware."),
-        ("Reliable Performance",     "Built for long-term dependable operation in real-world driving conditions."),
-        ("Quality Inspected",        "Fitment and function verified on every unit before leaving the warehouse."),
+        ("Accurate Listing",        "The item you receive matches the photos and specifications shown."),
+        ("Checked Before Shipping", "Condition and completeness verified before dispatch."),
+        ("Secure Packaging",        "Packed to arrive in the condition described."),
+        ("Prompt Handling",         "Orders ship within the stated handling time."),
+        ("Buyer Support",           "Questions answered quickly — message any time before or after purchase."),
     ],
 }
 
@@ -330,21 +353,43 @@ def _get_profile(title: str) -> dict:
     return _DEFAULT_PROFILE
 
 
+_COMPAT_MODEL_STOP_WORDS = (
+    "primed|painted|capa|new|oem|front|rear|left|right|sedan|coupe|suv|"
+    "truck|van|pickup|driver|passenger|pair|chrome|black|textured|"
+    "unpainted|bumper|fender|hood|grille|headlight|headlamp|taillight|"
+    "tail|mirror|door|panel|cover|assembly|quarter|valance|spoiler|"
+    "rocker|radiator|brake|pad|rotor|strut|exhaust|alternator|splash|"
+    "guard|kit|bracket|liner"
+)
+
+
 def _extract_compatibility(title: str, brand: str, specifics: dict) -> str:
     """
-    Build the compatibility line shown in the gold box.
+    Build the compatibility line shown under the listing title.
     Tries to extract year range and model from the title first,
     then falls back to brand + specifics.
+
+    Returns "" outside auto-parts mode: the model-guessing heuristic below
+    assumes vehicle titles ("2006-2007 Honda Accord ...") and misfires on
+    generic products — e.g. brand "Anker" followed by product words would
+    read as a vehicle model and produce "Fits: Anker Wireless Charger".
     """
+    if not _auto_parts_mode():
+        return ""
     # Try to pull year range from title e.g. "2006-2007 Honda Accord"
     year_match = re.search(r"((?:19|20)\d{2})\s*[-–]\s*((?:19|20)\d{2})", title)
     year_str   = f"{year_match.group(1)}-{year_match.group(2)}" if year_match else ""
 
-    # Try to pull model name — word(s) after brand in title
+    # Try to pull model name — word(s) after brand in title, stopping at
+    # the first position/attribute/part-type word so we don't swallow the
+    # part type itself (e.g. "Honda Accord Bumper Cover" -> model="Accord",
+    # not "Accord Bumper Cover").
     model_str = ""
     if brand:
-        m = re.search(rf"{re.escape(brand)}\s+([\w\s]+?)(?:\s+(?:Primed|CAPA|New|OEM|Front|Rear|Left|Right|sedan|coupe|suv)|$)",
-                      title, re.IGNORECASE)
+        m = re.search(
+            rf"{re.escape(brand)}\s+([\w\s-]+?)(?:\s+(?:{_COMPAT_MODEL_STOP_WORDS})\b|$)",
+            title, re.IGNORECASE,
+        )
         if m:
             model_str = m.group(1).strip()
 
@@ -357,21 +402,25 @@ def _extract_compatibility(title: str, brand: str, specifics: dict) -> str:
     if model_str:
         parts.append(model_str)
 
-    compat = " ".join(parts) if parts else (brand or "Specified vehicles")
+    # A compatibility line only means something when actual fitment data
+    # was extracted (a year range or a model). Brand alone is not fitment —
+    # "Fits: Anker" under a wireless charger is nonsense — so return ""
+    # and let the caller omit the line entirely.
+    compat = " ".join(parts) if (year_str or model_str) else ""
 
     # Add any fitment-related specifics
     fitment_keys = ["Fitment Type", "fitment type", "Placement on Vehicle", "placement on vehicle"]
     for k in fitment_keys:
         v = specifics.get(k, "")
-        if v and "specific" in v.lower():
+        if compat and v and "specific" in v.lower():
             compat += " (Specific fitment — please verify your model)"
             break
 
     return compat
 
 
-def _build_tech_table(specifics: dict) -> str:
-    """Build the Technical Data table rows from item specifics."""
+def _build_tech_table_v2(specifics: dict) -> str:
+    """Build the Specifications table rows from item specifics."""
     # Priority keys to show first, in this order
     priority = [
         "Fitment Type", "Type", "Material", "Model Number",
@@ -383,11 +432,11 @@ def _build_tech_table(specifics: dict) -> str:
     shown     = set()
 
     def _row(label, value, last=False):
-        border = "" if last else "border-bottom: 1px solid #ddd;"
+        border = "" if last else "border-bottom: 1px solid #f1f5f9;"
         return (
             f'<tr style="{border}">'
-            f'<td style="padding: 8px; font-weight: bold;">{label}</td>'
-            f'<td style="padding: 8px; text-align: right;">{value}</td>'
+            f'<td style="padding: 7px 0; color:#94a3b8;">{label}</td>'
+            f'<td style="padding: 7px 0; text-align: right; color:#0f172a; font-weight:600;">{value}</td>'
             f'</tr>'
         )
 
@@ -409,13 +458,20 @@ def _build_tech_table(specifics: dict) -> str:
             count += 1
 
     if not rows_html:
-        rows_html = _row("Fitment Type", "Direct Replacement", last=True)
+        # Neutral filler for items whose source listing carried no
+        # specifics at all — must read correctly for any product type.
+        rows_html = _row("Availability", "In stock, ready to ship", last=True)
 
     return rows_html
 
 
 def _build_interchange(specifics: dict, brand: str, compat: str) -> str:
-    """Build the compatibility & interchange box content."""
+    """Build the compatibility & interchange box content.
+
+    Returns "" when there's nothing meaningful to show (no part numbers,
+    no extracted fitment) — the caller then omits the whole box, which is
+    the normal case for non-automotive products.
+    """
     lines = []
 
     model_keys = ["Model Number", "Manufacturer Part Number", "OE/OEM Part Number", "Part Number"]
@@ -425,7 +481,8 @@ def _build_interchange(specifics: dict, brand: str, compat: str) -> str:
             lines.append(f"<strong>{k}:</strong> {v}")
             break
 
-    lines.append(f"<strong>Fits:</strong> {compat}")
+    if compat:
+        lines.append(f"<strong>Fits:</strong> {compat}")
 
     interchange_keys = ["Interchange Part Number", "Other Part Number"]
     for k in interchange_keys:
@@ -475,90 +532,104 @@ def build_description(
     profile = _get_profile(title)
     compat  = _extract_compatibility(title, brand, clean_specifics)
 
-    # Position badge — try specifics first, then passed argument, then title scan
+    # Position — try specifics first, then passed argument, then title scan
     pos = (
         clean_specifics.get("Placement on Vehicle")
         or clean_specifics.get("Position")
         or position
         or ""
     )
-    # Quick title scan for common position words
     if not pos:
         for word in ("Rear", "Front", "Left", "Right", "Driver", "Passenger"):
             if word.lower() in title.lower():
                 pos = word
                 break
 
-    position_badge = ""
-    if pos:
-        position_badge = (
-            f'<div style="background: #001F3F; color: #fff; padding: 10px 15px; '
-            f'border-radius: 5px; display: inline-block; font-weight: bold; margin-top: 10px;">'
-            f'📍 Position: {pos}'
-            f'</div>'
-        )
-
-    # Condition badge colour
+    # Condition dot colour — muted, not the old traffic-light badges
     cond_lower = condition.lower()
     if "used" in cond_lower or "pre" in cond_lower:
-        cond_colour = "#856404"
+        cond_colour = "#b45309"
     elif "refurb" in cond_lower:
-        cond_colour = "#0c5460"
+        cond_colour = "#0e7490"
     else:
-        cond_colour = "#155724"
+        cond_colour = "#0f766e"
 
-    # Build dynamic sections
-    tech_rows    = _build_tech_table(clean_specifics)
+    tech_rows    = _build_tech_table_v2(clean_specifics)
     interchange  = _build_interchange(clean_specifics, brand, compat)
     overview_txt = profile["overview"]
     cards        = profile["cards"]
     bullets      = profile["bullets"]
 
-    # Cards HTML
-    cards_html = ""
-    for emoji, heading, text in cards:
-        cards_html += f"""
-      <div style="padding: 15px; border: 1px solid #e1e1e1; border-radius: 8px; background: #fff; text-align: center;">
-        <div style="font-size: 24px; margin-bottom: 10px;">{emoji}</div>
-        <strong style="color: #003366; display: block; margin-bottom: 5px;">{heading}</strong>
-        <span style="font-size: 13px; color: #666;">{text}</span>
-      </div>"""
-
-    # Bullets HTML
-    bullets_html = ""
-    for heading, text in bullets:
-        bullets_html += f'\n        <li><strong>{heading}:</strong> {text}</li>'
-
-    # Condition badge
-    condition_badge = (
-        f'<span style="background: {cond_colour}; color: #fff; padding: 3px 10px; '
-        f'border-radius: 12px; font-size: 12px; font-weight: bold; margin-left: 10px;">'
-        f'{condition}</span>'
+    # Facts strip — short chips summarising condition / brand / position
+    fact_chips = [("Condition", condition, cond_colour)]
+    if brand:
+        fact_chips.append(("Brand", brand, "#334155"))
+    if pos:
+        fact_chips.append(("Position", pos, "#334155"))
+    chips_html = "".join(
+        f'<span style="display:inline-block; border:1px solid #dde3ea; border-radius:999px; '
+        f'padding:5px 14px; margin:0 8px 8px 0; font-size:12px; color:#334155; background:#f8fafc;">'
+        f'<span style="color:{color}; font-weight:700;">{label}</span> &nbsp;{value}</span>'
+        for label, value, color in fact_chips
     )
 
-    html = f"""<div style="font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 850px; margin: auto; color: #333; border: 1px solid #e1e1e1; border-radius: 12px; overflow: hidden; box-shadow: 0 4px 15px rgba(0,0,0,0.1);">
+    # Feature checklist — two-column list instead of a card grid
+    features_html = "".join(
+        f"""
+      <div style="flex: 1 1 260px; display:flex; gap:10px; align-items:flex-start; padding:12px 0; border-top:1px solid #edf1f5;">
+        <span style="flex:0 0 auto; width:20px; height:20px; border-radius:6px; background:#ecfdf5; color:#0f766e; font-size:12px; font-weight:700; display:flex; align-items:center; justify-content:center; margin-top:2px;">✓</span>
+        <span style="font-size:13.5px; line-height:1.55; color:#475569;"><strong style="color:#0f172a;">{heading}</strong> — {text}</span>
+      </div>"""
+        for _emoji, heading, text in cards
+    )
 
-  <div style="background: linear-gradient(135deg, #001F3F 0%, #003366 100%); padding: 30px; text-align: center; color: #FFFFFF;">
-    <h1 style="margin: 0; font-size: 28px; letter-spacing: 1px; text-transform: uppercase;">Replacement{condition_badge}</h1>
-    <h2 style="margin: 10px 0 0 0; font-size: 24px; color: #FFD700;">🚗 {title}</h2>
-    <p style="margin: 5px 0 0 0; font-size: 16px; opacity: 0.9;">Compatible with {brand if brand else 'Specified Vehicles'}</p>
+    # Highlights — numbered list instead of a dark bullet block
+    highlights_html = "".join(
+        f"""
+        <div style="display:flex; gap:10px; padding:9px 0; {"border-top:1px solid #f1f5f9;" if i else ""}">
+          <span style="flex:0 0 auto; font-size:12px; font-weight:700; color:#0f766e; width:18px;">{i+1:02d}</span>
+          <span style="font-size:13.5px; line-height:1.55; color:#334155;"><strong style="color:#0f172a;">{heading}:</strong> {text}</span>
+        </div>"""
+        for i, (heading, text) in enumerate(bullets)
+    )
+
+    # Sections that only make sense when the source data actually provides
+    # them (auto-parts fitment, part numbers). Omitted entirely — not shown
+    # with filler text — for generic products.
+    fits_line = (
+        f'<p style="margin:8px 0 0; font-size:13.5px; color:#64748b;">Fits: {compat}</p>'
+        if compat else ""
+    )
+    interchange_box = (
+        f"""<div style="margin-top:26px; background:#f8fafc; border:1px solid #edf1f5; border-radius:10px; padding:16px 18px;">
+      <p style="margin:0 0 8px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#0f766e;">Compatibility &amp; Interchange</p>
+      <p style="margin:0; font-size:12.5px; color:#475569; font-family:'SFMono-Regular', Consolas, 'Courier New', monospace; line-height:1.6;">{interchange}</p>
+    </div>"""
+        if interchange else ""
+    )
+
+    html = f"""<div style="font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 820px; margin: auto; color: #334155; background:#ffffff; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
+
+  <div style="height:6px; background: linear-gradient(90deg, #0f766e 0%, #14b8a6 50%, #0f766e 100%);"></div>
+
+  <div style="padding: 28px 30px 20px;">
+    <p style="margin:0 0 6px; font-size:11px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; color:#0f766e;">Product Listing</p>
+    <h1 style="margin:0; font-size:22px; line-height:1.35; color:#0f172a; font-weight:800;">{title}</h1>
+    {fits_line}
+    <div style="margin-top:16px;">{chips_html}</div>
   </div>
 
-  <div style="padding: 25px; background-color: #fdfdfd;">
+  <div style="padding: 0 30px 26px;">
 
-    <div style="display: flex; flex-wrap: wrap; gap: 20px; margin-bottom: 30px;">
-
-      <div style="flex: 1.2; min-width: 300px;">
-        <h3 style="color: #001F3F; border-bottom: 2px solid #FFD700; padding-bottom: 5px; display: inline-block;">Product Overview</h3>
-        <p style="font-size: 15px; line-height: 1.8; color: #555;">
-          {overview_txt}
-        </p>
-        {position_badge}
+    <div style="display:flex; flex-wrap:wrap; gap:28px; padding-top:6px;">
+      <div style="flex: 1.3; min-width: 280px;">
+        <p style="margin:0 0 10px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#94a3b8; border-bottom:1px solid #edf1f5; padding-bottom:8px;">Overview</p>
+        <p style="font-size: 14px; line-height: 1.75; color: #475569; margin:0;">{overview_txt}</p>
       </div>
 
-      <div style="flex: 0.8; min-width: 300px; background: #f4f7f9; padding: 20px; border-radius: 10px; border: 1px solid #d6e0e9;">
-        <h3 style="color: #001F3F; margin-top: 0; font-size: 18px; text-align: center;">Technical Data</h3>
-        <table style="width: 100%; font-size: 14px; border-collapse: collapse;">
+      <div style="flex: 1; min-width: 240px;">
+        <p style="margin:0 0 10px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#94a3b8; border-bottom:1px solid #edf1f5; padding-bottom:8px;">Specifications</p>
+        <table style="width: 100%; font-size: 13px; border-collapse: collapse;">
           <tbody>
             {tech_rows}
           </tbody>
@@ -566,28 +637,25 @@ def build_description(
       </div>
     </div>
 
-    <h3 style="text-align: center; color: #001F3F; font-size: 24px; margin-bottom: 20px;">Why Choose This Part?</h3>
-    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 15px; margin-bottom: 30px;">
-      {cards_html}
+    <div style="margin-top:26px;">
+      <p style="margin:0 0 4px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#94a3b8; border-bottom:1px solid #edf1f5; padding-bottom:8px;">What's Included</p>
+      <div style="display:flex; flex-wrap:wrap; gap:0 24px;">
+        {features_html}
+      </div>
     </div>
 
-    <div style="background: #FFF9E6; border: 1px dashed #FFD700; padding: 15px; border-radius: 8px; margin-bottom: 30px;">
-      <h4 style="margin: 0 0 10px 0; color: #856404; text-transform: uppercase; font-size: 13px;">Compatibility &amp; Interchange</h4>
-      <p style="margin: 0; font-size: 13px; color: #666; font-family: 'Courier New', Courier, monospace; line-height: 1.4;">
-        {interchange}
-      </p>
-    </div>
+    {interchange_box}
 
-    <div style="background: #001F3F; color: white; padding: 25px; border-radius: 10px;">
-      <h3 style="color: #FFD700; margin-top: 0; font-size: 20px;">🚀 Key Performance Highlights</h3>
-      <ul style="margin: 0; padding-left: 20px; font-size: 14px; line-height: 1.8;">{bullets_html}
-      </ul>
+    <div style="margin-top:26px;">
+      <p style="margin:0 0 4px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#94a3b8; border-bottom:1px solid #edf1f5; padding-bottom:8px;">Key Points</p>
+      {highlights_html}
     </div>
 
   </div>
 
-  <div style="background: #f1f1f1; padding: 15px; text-align: center; font-size: 12px; color: #888;">
-    • Quality Inspected • Ready to Ship
+  <div style="border-top:1px solid #edf1f5; padding: 14px 30px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size: 11.5px; color: #94a3b8;">
+    <span>Inspected before shipping</span>
+    <span>Ships promptly after payment</span>
   </div>
 </div>"""
 

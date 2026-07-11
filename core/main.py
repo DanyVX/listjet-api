@@ -44,6 +44,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--config", help="Path to config.json")
     p.add_argument("--keyword", help="Search keyword (enables non-interactive mode)")
     p.add_argument("--seller", help="Override supplier eBay username for this run")
+    p.add_argument("--item-ids", default="",
+                   help="Comma-separated eBay item numbers to list directly — "
+                        "skips the keyword search and fetches exactly these "
+                        "items (enables non-interactive mode)")
+    p.add_argument("--account-id", default="",
+                   help="Opaque per-customer id used to scope the seen-items "
+                        "dedupe registry in multi-tenant deployments")
     p.add_argument("--min-price", type=float, default=None)
     p.add_argument("--max-price", type=float, default=None)
     p.add_argument("--condition", choices=["ANY", "NEW", "USED"], default="ANY")
@@ -75,7 +82,7 @@ import search            # noqa: E402
 import dedupe            # noqa: E402
 import build             # noqa: E402
 import diagnose          # noqa: E402
-from auth import EbayQuotaExhaustedError  # noqa: E402
+from auth import EbayQuotaExhaustedError, EbayAuthError  # noqa: E402
 
 JSON_MODE = ARGS.json
 
@@ -91,10 +98,30 @@ def log(msg: str = "") -> None:
 
 def settings_from_args() -> dict:
     errors = []
-    if not ARGS.keyword:
-        errors.append("--keyword is required in non-interactive mode")
+
+    # Direct item-number mode: the user supplies exact eBay item numbers,
+    # so no keyword and no supplier username are needed — the Browse API
+    # item endpoint takes just the id.
+    item_ids = []
+    seen_ids = set()
+    for raw_id in (ARGS.item_ids or "").replace("\n", ",").split(","):
+        iid = raw_id.strip()
+        if not iid or iid in seen_ids:
+            continue
+        seen_ids.add(iid)
+        if not re.fullmatch(r"\d{9,19}", iid):
+            errors.append(f"'{iid}' is not a valid eBay item number (expect 9-19 digits)")
+            continue
+        item_ids.append(iid)
+
+    # If the user attempted item mode at all, don't pile on keyword/seller
+    # errors when their ids happened to be invalid — the id errors above
+    # already tell them exactly what to fix.
+    item_mode_attempted = bool((ARGS.item_ids or "").strip())
+    if not ARGS.keyword and not item_ids and not item_mode_attempted:
+        errors.append("--keyword or --item-ids is required in non-interactive mode")
     seller = ARGS.seller or config.SOURCE_SELLER
-    if not seller:
+    if not seller and not item_ids and not item_mode_attempted:
         errors.append("supplier missing: pass --seller or set supplier.seller_id in config.json")
     location = ARGS.location or ""
     if not re.fullmatch(r"[^,]+,\s*[A-Za-z]{2}", location or ""):
@@ -120,16 +147,18 @@ def settings_from_args() -> dict:
         min_p, max_p = max_p, min_p
 
     return {
-        "keyword":   ARGS.keyword.strip(),
-        "min_price": min_p,
-        "max_price": max_p,
-        "condition": None if ARGS.condition == "ANY" else ARGS.condition,
-        "quantity":  max(1, ARGS.quantity),
-        "max_items": max(1, ARGS.max_items),
-        "location":  location.strip(),
-        "postal":    postal.strip(),
-        "dispatch":  ARGS.dispatch if ARGS.dispatch is not None
-                     else int(config.FIXED_DISPATCH_DAYS),
+        "keyword":    (ARGS.keyword or "").strip(),
+        "item_ids":   item_ids,
+        "min_price":  min_p,
+        "max_price":  max_p,
+        "condition":  None if ARGS.condition == "ANY" else ARGS.condition,
+        "quantity":   max(1, ARGS.quantity),
+        "max_items":  max(1, ARGS.max_items),
+        "location":   location.strip(),
+        "postal":     postal.strip(),
+        "dispatch":   ARGS.dispatch if ARGS.dispatch is not None
+                      else int(config.FIXED_DISPATCH_DAYS),
+        "account_id": (ARGS.account_id or "").strip(),
     }
 
 
@@ -226,6 +255,7 @@ def settings_interactive() -> dict:
         "keyword": keyword, "min_price": min_price, "max_price": max_price,
         "condition": condition, "quantity": quantity, "max_items": max_items,
         "location": location, "postal": postal, "dispatch": dispatch,
+        "account_id": (ARGS.account_id or "").strip(),
     }
 
     mn = f"${min_price:.2f}" if min_price else "Any"
@@ -253,6 +283,7 @@ def search_and_filter(settings: dict) -> list:
     if not summaries:
         return []
     dedupe.load()
+    account_id = settings.get("account_id") or ""
     new_summaries, skipped = [], 0
     excl = getattr(config, "EXCLUDE_TITLE_KEYWORDS", [])
     for summary in summaries:
@@ -261,7 +292,7 @@ def search_and_filter(settings: dict) -> list:
         if excl and any(x in title_l for x in excl):
             skipped += 1
             continue
-        if dedupe.is_seen(seller_id):
+        if dedupe.is_seen(seller_id, account_id=account_id):
             skipped += 1
             continue
         new_summaries.append(summary)
@@ -271,9 +302,31 @@ def search_and_filter(settings: dict) -> list:
     return new_summaries
 
 
-def fetch_and_build(summaries: list, settings: dict) -> list:
+def items_from_ids(settings: dict) -> list:
+    """
+    Direct-listing mode: turn the user's pasted eBay item numbers into the
+    same summary dicts the keyword search produces, minus anything already
+    listed. fetch_and_build() then fetches full details per id exactly as
+    it does for search results — no separate code path downstream.
+    """
+    dedupe.load()
+    account_id = settings.get("account_id") or ""
+    fresh, already_listed = [], 0
+    for iid in settings["item_ids"][: max(1, settings.get("max_items", 50))]:
+        if dedupe.is_seen(iid, account_id=account_id):
+            already_listed += 1
+            continue
+        fresh.append({"legacyItemId": iid})
+    if already_listed:
+        log(f"[main] {already_listed} item number(s) skipped — already listed previously.")
+    log(f"[main] {len(fresh)} item number(s) to process.\n")
+    return fresh
+
+
+def fetch_and_build(summaries: list, settings: dict) -> tuple[list, dict]:
     log(f"[main] Fetching details for {len(summaries)} item(s)...")
-    rows, skipped = [], 0
+    account_id = settings.get("account_id") or ""
+    rows, skipped, low_confidence = [], 0, 0
     for idx, summary in enumerate(summaries, 1):
         seller_id = str(summary.get("legacyItemId") or summary.get("itemId") or "").strip()
         title_preview = (summary.get("title") or "")[:42]
@@ -282,45 +335,82 @@ def fetch_and_build(summaries: list, settings: dict) -> list:
             log(f"  {idx:<4} {title_preview:<44} [SKIP] no detail/categoryId")
             skipped += 1
             continue
+
+        verdict = build.assess_confidence(summary, detail, settings)
+        if not verdict["ok"]:
+            log(f"  {idx:<4} {title_preview:<44} [SKIP] low confidence: {'; '.join(verdict['reasons'])}")
+            low_confidence += 1
+            # Still mark it seen — re-fetching the same bad listing on every
+            # future run wastes API quota for a result we already rejected.
+            dedupe.mark_seen(seller_id, account_id=account_id, meta={"title": title_preview})
+            continue
+
         row = build.build_row(summary, detail, settings)
         rows.append(row)
         log(f"  {idx:<4} {title_preview:<44} "
             f"${row.get('_source_price', 0):>8.2f} -> ${row.get('_listing_price', 0):>8.2f}")
-        dedupe.mark_seen(seller_id, meta={
+        dedupe.mark_seen(seller_id, account_id=account_id, meta={
             "sku": row.get("CustomLabel", ""),
             "title": row.get("_title", ""),
             "our_price": row.get("_listing_price", 0.0),
         })
         time.sleep(0.3)
     if skipped:
-        log(f"  [INFO] {skipped} item(s) skipped.")
+        log(f"  [INFO] {skipped} item(s) skipped (no detail).")
+    if low_confidence:
+        log(f"  [INFO] {low_confidence} item(s) skipped (low confidence — no listing generated).")
     log(f"  {len(rows)} row(s) built.\n")
-    return rows
+    return rows, {"skipped_no_detail": skipped, "skipped_low_confidence": low_confidence}
 
 
 def main() -> None:
-    non_interactive = bool(ARGS.keyword)
+    non_interactive = bool(ARGS.keyword or ARGS.item_ids)
     try:
         settings = settings_from_args() if non_interactive else settings_interactive()
 
-        new_summaries = search_and_filter(settings)
+        item_mode = bool(settings.get("item_ids"))
+        new_summaries = items_from_ids(settings) if item_mode else search_and_filter(settings)
         if not new_summaries:
             dedupe.update_stats()
-            if JSON_MODE:
-                print(json.dumps({"status": "empty",
-                                  "message": "No new items found (all seen or no results)."}))
+            if item_mode:
+                message = ("Every item number you provided has already been "
+                           "listed previously — nothing new to generate.")
             else:
-                log("\n[main] No new items found.\n")
+                message = "No new items found (all seen or no results)."
+            if JSON_MODE:
+                print(json.dumps({"status": "empty", "message": message}))
+            else:
+                log(f"\n[main] {message}\n")
             sys.exit(0)
 
-        rows = fetch_and_build(new_summaries, settings)
+        rows, build_stats = fetch_and_build(new_summaries, settings)
         if not rows:
             dedupe.update_stats()
-            if JSON_MODE:
-                print(json.dumps({"status": "empty",
-                                  "message": "No rows built."}))
+            if item_mode and build_stats["skipped_no_detail"]:
+                message = (
+                    f"{build_stats['skipped_no_detail']} of the item number(s) couldn't be "
+                    "fetched — check they're correct and the listings are still active on eBay."
+                    + (f" {build_stats['skipped_low_confidence']} more lacked enough usable "
+                       "data (price/photos) to list." if build_stats["skipped_low_confidence"] else "")
+                )
+            elif build_stats["skipped_low_confidence"] and not build_stats["skipped_no_detail"]:
+                message = (
+                    f"Found {build_stats['skipped_low_confidence']} matching item(s), but none were "
+                    "confident matches (missing price, missing photos, or a weak keyword match) — "
+                    "no listings were generated rather than risk a bad one."
+                )
+            elif build_stats["skipped_low_confidence"] or build_stats["skipped_no_detail"]:
+                message = (
+                    f"Found {len(new_summaries)} item(s), but none had enough usable data to list "
+                    f"({build_stats['skipped_no_detail']} unavailable, "
+                    f"{build_stats['skipped_low_confidence']} low-confidence)."
+                )
             else:
-                log("\n[main] No rows built.\n")
+                message = "No rows built."
+            if JSON_MODE:
+                print(json.dumps({"status": "empty", "message": message}))
+            else:
+                log(f"\n[main] {message}\n")
             sys.exit(0)
 
         ebay_path, tracking_path = build.save_both(rows, settings)
@@ -337,8 +427,8 @@ def main() -> None:
                 "ebay_csv": ebay_path,
                 "tracking_csv": tracking_path,
                 "total_value": round(sum(r.get("_listing_price", 0) for r in rows), 2),
-                "keyword": settings["keyword"],
-                "supplier": config.SOURCE_SELLER,
+                "keyword": settings["keyword"] or "direct item numbers",
+                "supplier": config.SOURCE_SELLER or "multiple sellers",
             }))
         else:
             log(f"""
@@ -359,6 +449,14 @@ def main() -> None:
     except EbayQuotaExhaustedError as exc:
         if JSON_MODE:
             print(json.dumps({"status": "quota_exhausted", "errors": [str(exc)]}))
+            sys.exit(1)
+        raise
+    except EbayAuthError as exc:
+        # Backend/credentials problem, not a user input problem — server.py
+        # maps this to a 503 instead of a 422 so the web app tells the user
+        # "try again shortly" rather than "fix your search".
+        if JSON_MODE:
+            print(json.dumps({"status": "auth_error", "errors": [str(exc)]}))
             sys.exit(1)
         raise
     except Exception as exc:  # surfaced legibly for the web backend

@@ -28,6 +28,7 @@ Dependencies:
 """
 import csv
 import os
+import re
 import sys
 from datetime import datetime
 
@@ -139,9 +140,13 @@ def merge(result_csv: str, swyft_csv: str) -> str:
             row["STATUS"]      = "ACTIVE"
             matched += 1
 
-            # Also update dedupe registry
-            # SKU format is CPW-{sellerItemId} — extract seller item id
-            seller_id = sku.replace("CPW-", "").strip()
+            # Also update dedupe registry.
+            # SKU format is {prefix}{sellerItemId} where the prefix is
+            # config-driven (output.sku_prefix; historically "CPW-", now
+            # "LJ-" by default). Strip whatever leading alpha prefix is
+            # present rather than hardcoding one, so both old CPW- SKUs
+            # and new ones resolve to the numeric seller item id.
+            seller_id = re.sub(r"^[A-Za-z]+-", "", sku).strip()
             if seller_id:
                 dedupe.add_ebay_item_num(seller_id, item_num)
         else:

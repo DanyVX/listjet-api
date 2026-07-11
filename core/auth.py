@@ -41,7 +41,6 @@ Dependencies
 
 import base64
 import json
-import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,6 +63,16 @@ except ImportError:
 
 class EbayQuotaExhaustedError(RuntimeError):
     """Every configured eBay keyset has hit its daily call limit."""
+
+
+class EbayAuthError(RuntimeError):
+    """eBay OAuth credentials are missing or the token exchange failed.
+
+    Raised instead of calling sys.exit() so callers running inside a
+    subprocess (server.py -> main.py) can catch it, emit clean JSON, and
+    exit with a controlled status code instead of dying with a bare
+    traceback that main.py's --json mode can't capture.
+    """
 
 
 # ── In-memory token cache ────────────────────────────────────────────────────
@@ -190,23 +199,33 @@ def _fetch_token(idx: int) -> str:
         )
     except requests.exceptions.RequestException as exc:
         print(f"\n[auth] ERROR: Network error calling eBay OAuth (keyset {idx}): {exc}")
-        sys.exit(1)
+        raise EbayAuthError(
+            "Could not reach eBay's authentication service. This is usually "
+            "temporary — please try again in a moment."
+        ) from exc
 
     if response.status_code != 200:
         print(
             f"\n[auth] ERROR: eBay OAuth returned HTTP {response.status_code} "
             f"(keyset {idx}).\n  Response: {response.text[:400]}"
         )
-        sys.exit(1)
+        raise EbayAuthError(
+            "eBay rejected our authentication request. If this persists, the "
+            "configured eBay API credentials may have expired or been revoked."
+        )
 
-    data = response.json()
+    try:
+        data = response.json()
+    except ValueError as exc:
+        print(f"\n[auth] ERROR: eBay OAuth returned non-JSON response (keyset {idx}).")
+        raise EbayAuthError("eBay's authentication service returned an unexpected response.") from exc
 
     if "access_token" not in data:
         print(
             f"\n[auth] ERROR: eBay OAuth response missing 'access_token' "
             f"(keyset {idx}).\n  Response: {data}"
         )
-        sys.exit(1)
+        raise EbayAuthError("eBay's authentication service did not return a usable token.")
 
     _token_cache[idx] = {
         "token": data["access_token"],
@@ -246,7 +265,9 @@ def get_token() -> str:
             "  Set EBAY_APP_ID_1/EBAY_CERT_ID_1 (or EBAY_APP_ID/EBAY_CERT_ID) "
             "— see .env.example."
         )
-        sys.exit(1)
+        raise EbayAuthError(
+            "The server has no eBay API credentials configured. Contact support."
+        )
 
     idx = _select_and_record_keyset()
     return _fetch_token(idx)
