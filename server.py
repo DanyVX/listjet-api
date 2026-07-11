@@ -134,6 +134,68 @@ def health():
     return {"ok": True, "creds": _has_ebay_creds()}
 
 
+class PreviewRequest(BaseModel):
+    item_id: str = Field(pattern=r"^\d{9,19}$")
+    account_id: str | None = Field(default=None, max_length=128)
+
+
+@app.post("/item-preview")
+def item_preview(req: PreviewRequest, x_api_key: str = Header(default="")):
+    """
+    Lightweight lookup for the interactive single-item flow: the web UI
+    calls this as the user adds each item number, so they see the item's
+    title/price (or a clear error) immediately instead of finding out at
+    the end of the session. Costs one eBay Browse call; nothing is built,
+    nothing is marked seen, no user quota is consumed.
+
+    Runs in-process (unlike /generate's subprocess) because it's a single
+    read-only API call with nothing to isolate.
+    """
+    _check_api_key(x_api_key)
+    if not _has_ebay_creds():
+        raise HTTPException(500, "Server missing eBay credentials")
+
+    account_id = (req.account_id or "").strip()
+    if account_id and not _ACCOUNT_ID_RE.match(account_id):
+        raise HTTPException(400, "Invalid account identifier")
+
+    if str(CORE) not in sys.path:
+        sys.path.insert(0, str(CORE))
+    import search as _search              # noqa: PLC0415 — lazy, needs CORE on path
+    import dedupe as _dedupe              # noqa: PLC0415
+    from auth import EbayAuthError, EbayQuotaExhaustedError  # noqa: PLC0415
+
+    try:
+        detail = _search.fetch_detail(req.item_id)
+    except EbayQuotaExhaustedError as exc:
+        raise HTTPException(429, str(exc))
+    except EbayAuthError:
+        raise HTTPException(503, "The listing service is temporarily unavailable. Please try again shortly.")
+    except Exception:
+        logger.exception("item preview failed for %s", req.item_id)
+        raise HTTPException(502, "Couldn't reach eBay to look up that item — try again in a moment.")
+
+    if not detail:
+        return {
+            "ok": False,
+            "item_id": req.item_id,
+            "error": "Item not found — check the number and that the listing is still active on eBay.",
+        }
+
+    price = (detail.get("price") or {})
+    return {
+        "ok": True,
+        "item_id": req.item_id,
+        "title": (detail.get("title") or "")[:120],
+        "price": price.get("value"),
+        "currency": price.get("currency", "USD"),
+        "image": (detail.get("image") or {}).get("imageUrl", ""),
+        "seller": (detail.get("seller") or {}).get("username", ""),
+        # Warn at add-time instead of surprising the user at generate-time.
+        "already_listed": _dedupe.is_seen(req.item_id, account_id=account_id),
+    }
+
+
 @app.post("/generate")
 async def generate(req: GenerateRequest, x_api_key: str = Header(default="")):
     _check_api_key(x_api_key)
