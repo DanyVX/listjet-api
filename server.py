@@ -400,13 +400,16 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
             stdout_bytes = b""
         await proc.wait()
 
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
         try:
-            result = json.loads(stdout_bytes.decode("utf-8", errors="replace").strip().splitlines()[-1])
+            result = json.loads(stdout_text.strip().splitlines()[-1])
         except Exception:
-            logger.error(
-                "streamed pipeline run %s produced no parseable JSON (exit=%s)\nstderr tail: %s",
-                run_id, proc.returncode, "\n".join(stderr_tail[-40:]),
-            )
+            # Logged as separate lines (not one multi-line message) so it's
+            # actually visible in log viewers that truncate or collapse
+            # multi-line entries.
+            logger.error("streamed pipeline run %s produced no parseable JSON (exit=%s)", run_id, proc.returncode)
+            logger.error("run %s stdout was %d byte(s): %r", run_id, len(stdout_bytes), stdout_text[-2000:])
+            logger.error("run %s stderr tail (%d line(s)): %s", run_id, len(stderr_tail), " | ".join(stderr_tail[-40:]) or "(empty)")
             yield sse({"type": "error", "status_code": 500,
                        "message": "Something went wrong while generating your listings. "
                                   "Please try again — if this keeps happening, contact support."})
@@ -563,10 +566,9 @@ def _run_generation(req: GenerateRequest, account_id: str, item_ids: list[str]) 
         try:
             result = json.loads(proc.stdout.strip().splitlines()[-1])
         except Exception:
-            logger.error(
-                "pipeline run %s produced no parseable JSON (exit=%s)\nstdout: %s\nstderr: %s",
-                run_id, proc.returncode, proc.stdout[-2000:], proc.stderr[-2000:],
-            )
+            logger.error("pipeline run %s produced no parseable JSON (exit=%s)", run_id, proc.returncode)
+            logger.error("run %s stdout was %d byte(s): %r", run_id, len(proc.stdout), proc.stdout[-2000:])
+            logger.error("run %s stderr was %d byte(s): %r", run_id, len(proc.stderr), proc.stderr[-2000:])
             raise HTTPException(
                 500, "Something went wrong while generating your listings. "
                 "Please try again — if this keeps happening, contact support."

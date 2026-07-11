@@ -110,6 +110,15 @@ from auth import EbayQuotaExhaustedError, EbayAuthError  # noqa: E402
 JSON_MODE = ARGS.json or ARGS.events
 EVENTS_MODE = ARGS.events
 
+# Set to True the moment valid JSON has been printed to stdout. The
+# top-level safety net at the bottom of this file checks it before the
+# process exits — if something manages to terminate the pipeline without
+# going through one of the normal "print JSON, then sys.exit()" paths
+# (an unexpected SystemExit, an exception type that slips past `except
+# Exception`, etc.), the web API would otherwise see a process that exited
+# with nothing parseable on stdout and can only show a generic error.
+_JSON_EMITTED = False
+
 
 def log(msg: str = "") -> None:
     """In --json mode, human output goes to stderr; stdout stays clean JSON."""
@@ -127,6 +136,14 @@ def emit(event_type: str, **fields) -> None:
         return
     payload = {"type": event_type, **fields}
     print("@@EVT@@" + json.dumps(payload), file=sys.stderr, flush=True)
+
+
+def print_json(payload: dict) -> None:
+    """Print the final JSON result to stdout and record that it happened —
+    see _JSON_EMITTED above."""
+    global _JSON_EMITTED
+    print(json.dumps(payload))
+    _JSON_EMITTED = True
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -169,7 +186,7 @@ def settings_from_args() -> dict:
 
     if errors:
         if JSON_MODE:
-            print(json.dumps({"status": "error", "errors": errors}))
+            print_json({"status": "error", "errors": errors})
         else:
             for e in errors:
                 log(f"  ERROR: {e}")
@@ -194,7 +211,7 @@ def settings_from_args() -> dict:
 
     if errors:
         if JSON_MODE:
-            print(json.dumps({"status": "error", "errors": errors}))
+            print_json({"status": "error", "errors": errors})
         else:
             for e in errors:
                 log(f"  ERROR: {e}")
@@ -461,7 +478,7 @@ def main() -> None:
             else:
                 message = "No new items found (all seen or no results)."
             if JSON_MODE:
-                print(json.dumps({"status": "empty", "message": message}))
+                print_json({"status": "empty", "message": message})
                 emit("complete", status="empty")
             else:
                 log(f"\n[main] {message}\n")
@@ -492,7 +509,7 @@ def main() -> None:
             else:
                 message = "No rows built."
             if JSON_MODE:
-                print(json.dumps({"status": "empty", "message": message}))
+                print_json({"status": "empty", "message": message})
                 emit("complete", status="empty")
             else:
                 log(f"\n[main] {message}\n")
@@ -521,7 +538,7 @@ def main() -> None:
         emit("stage", stage="finalizing", status="done")
 
         if JSON_MODE:
-            print(json.dumps({
+            print_json({
                 "status": "success",
                 "rows": len(rows),
                 "ebay_csv": ebay_path,
@@ -545,7 +562,7 @@ def main() -> None:
                     }
                     for i, r in enumerate(rows)
                 ],
-            }))
+            })
             emit("complete", status="success")
         else:
             log(f"""
@@ -565,7 +582,7 @@ def main() -> None:
         sys.exit(130)
     except EbayQuotaExhaustedError as exc:
         if JSON_MODE:
-            print(json.dumps({"status": "quota_exhausted", "errors": [str(exc)]}))
+            print_json({"status": "quota_exhausted", "errors": [str(exc)]})
             emit("complete", status="quota_exhausted")
             sys.exit(1)
         raise
@@ -574,17 +591,40 @@ def main() -> None:
         # maps this to a 503 instead of a 422 so the web app tells the user
         # "try again shortly" rather than "fix your search".
         if JSON_MODE:
-            print(json.dumps({"status": "auth_error", "errors": [str(exc)]}))
+            print_json({"status": "auth_error", "errors": [str(exc)]})
             emit("complete", status="auth_error")
             sys.exit(1)
         raise
     except Exception as exc:  # surfaced legibly for the web backend
         if JSON_MODE:
-            print(json.dumps({"status": "error", "errors": [str(exc)]}))
+            # Full traceback to stderr — never to the client (server.py
+            # keeps stdout/stderr server-side and shows a generic message),
+            # but this is what makes an unexpected bug diagnosable from
+            # Render's logs instead of a dead end.
+            import traceback
+            traceback.print_exc(file=sys.stderr)
+            print_json({"status": "error", "errors": [str(exc) or type(exc).__name__]})
             emit("complete", status="error")
             sys.exit(1)
         raise
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit:
+        # main() already prints valid JSON before every sys.exit() call it
+        # makes — this just lets those exits proceed normally.
+        raise
+    except BaseException as exc:  # noqa: BLE001 — last-resort safety net
+        # Anything that reaches here escaped main()'s own exception
+        # handling entirely (an exception type that isn't a subclass of
+        # Exception, or a bug in the handling itself). Without this, the
+        # process would exit with nothing parseable on stdout and the web
+        # API could only ever show "something went wrong" with no way to
+        # diagnose it. Guarantee *some* valid JSON reaches stdout instead.
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        if JSON_MODE and not _JSON_EMITTED:
+            print_json({"status": "error", "errors": [f"{type(exc).__name__}: {exc}"]})
+        sys.exit(1)
