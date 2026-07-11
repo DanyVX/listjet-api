@@ -396,6 +396,7 @@ def _extract_specifics(detail: Optional[dict]) -> dict:
     }
 
     upc_written = False  # ensure only one UPC entry
+    mpn_written = False  # true once a real (non-blank) MPN value is captured
 
     for spec in detail.get("localizedAspects", []):
         name  = spec.get("name", "").replace("*", "").strip()
@@ -414,6 +415,15 @@ def _extract_specifics(detail: Optional[dict]) -> dict:
                 upc_written = True
             continue
 
+        # MPN — keep the supplier's real value when they provide one;
+        # falls back to "Does Not Apply" below only if they never do.
+        if name.upper() == "MPN":
+            if value and not mpn_written:
+                csv_specifics["C:MPN"] = value[:65]
+                desc_specifics["MPN"]  = value[:65]
+                mpn_written = True
+            continue
+
         if name and value and "<" not in value and ">" not in value:
             csv_specifics[f"C:{name}"] = value[:65]
             desc_specifics[name]       = value[:65]
@@ -422,6 +432,12 @@ def _extract_specifics(detail: Optional[dict]) -> dict:
     if not upc_written:
         csv_specifics["C:UPC"] = "Does Not Apply"
         desc_specifics["UPC"]  = "Does Not Apply"
+
+    # Same for MPN — eBay expects the field filled even when the supplier
+    # doesn't provide a real manufacturer part number.
+    if not mpn_written:
+        csv_specifics["C:MPN"] = "Does Not Apply"
+        desc_specifics["MPN"]  = "Does Not Apply"
 
     return csv_specifics, desc_specifics
 
