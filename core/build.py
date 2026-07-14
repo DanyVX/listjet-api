@@ -227,7 +227,11 @@ def _extract_model(source: str, brand: str) -> str:
     words = []
     for raw_word in source[m.end():].split()[:3]:
         bare = re.sub(r'[^A-Za-z0-9\-]', '', raw_word).lower()
-        if not bare or bare in _MODEL_STOP_WORDS or re.fullmatch(r'(19|20)\d{2}', bare):
+        # Stop at a lone year ("2016") AND a year range ("2016-2017") —
+        # missing the range form let a fitment year get swallowed into
+        # the guessed model, e.g. model="Civic 2016-2017" instead of
+        # "Civic", which then duplicated the Year slot in the title.
+        if not bare or bare in _MODEL_STOP_WORDS or re.fullmatch(r'(?:(?:19|20)\d{2})(?:-(?:19|20)\d{2})?', bare):
             break
         candidate = words + [raw_word.strip(",.")]
         # Cap length on a WORD boundary — a character slice would emit
@@ -322,6 +326,36 @@ def _enrich_with_source_words(title: str, source: str, limit: int = 80) -> str:
     return title
 
 
+def _motors_part_type_fallback(source: str, make: str, model: str,
+                               year: str, position: str) -> str:
+    """
+    Derive the Part Type slot from the raw title when no search keyword
+    is available (item-number mode has no keyword field at all). Strips
+    noise words AND everything this generator already extracts into its
+    own slot — year, make, model, position — not just generic filler.
+
+    Without stripping those, leftover fragments ("Honda Civic", a
+    dangling "-" left behind when a year range gets torn apart) leak
+    into Part Type and then duplicate the Year/Make/Model segment when
+    _compose_motors_title() joins everything together.
+    """
+    text = _TITLE_NOISE_RE.sub(" ", source)
+    # Strip the exact extracted year token first (as one unit, so a
+    # range like "2016-2017" doesn't leave its hyphen stranded the way
+    # stripping "2016" and "2017" separately would), then mop up any
+    # other lone years the extractor didn't pick.
+    if year:
+        text = re.sub(re.escape(year), " ", text, flags=re.IGNORECASE)
+    text = re.sub(r'\b(?:19|20)\d{2}\b', " ", text)
+    for phrase in (make, model, position):
+        for word in (phrase or "").split():
+            text = re.sub(rf'\b{re.escape(word)}\b', " ", text, flags=re.IGNORECASE)
+    # Collapse punctuation a removed word leaves stranded between spaces
+    # (e.g. the "-" from a torn-apart year range).
+    text = re.sub(r'(?<!\w)[-/](?!\w)', " ", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
 def _compose_motors_title(part_type: str, position: str, year: str, make: str,
                           model: str, attribute: str, limit: int = 80) -> str:
     """
@@ -379,23 +413,31 @@ def generate_seo_title(raw_title: str, keyword: str, brand: str, specifics: dict
     motors = getattr(config, "SITE_ID", "US") == "eBayMotors"
 
     model = _extract_model(source, brand)
-
     part_type = (keyword or "").strip()
-    if not part_type:
-        # No configured keyword to fall back on — better than a blank slot.
-        part_type = _TITLE_NOISE_RE.sub(" ", source)
-        if motors:
-            part_type = re.sub(r'\b(19|20)\d{2}\b', " ", part_type)
-        part_type = re.sub(r"\s{2,}", " ", part_type).strip()
-    part_type = _title_case_words(part_type)
 
     if motors:
+        # Item-number mode has no search keyword, so part_type always
+        # falls back to the source title here — compute year/position
+        # FIRST so the fallback can strip them out (plus make/model), not
+        # just generic noise words. Without this, leftover fragments like
+        # "Honda Civic" or a dangling "-" from a torn-apart year range
+        # leaked into the Part Type slot and duplicated the Year/Make/
+        # Model slot in the composed title.
         year      = _extract_year(source)
         position  = _extract_position(source)
         attribute = _extract_attribute(source, specifics)
+        if not part_type:
+            part_type = _motors_part_type_fallback(source, brand, model, year, position)
+        part_type = _title_case_words(part_type)
         # Fixed template — no free-form enrichment pass afterwards, so the
         # locked format is never altered by appended source-title words.
         return _compose_motors_title(part_type, position, year, brand, model, attribute)
+
+    if not part_type:
+        # No configured keyword to fall back on — better than a blank slot.
+        part_type = _TITLE_NOISE_RE.sub(" ", source)
+        part_type = re.sub(r"\s{2,}", " ", part_type).strip()
+    part_type = _title_case_words(part_type)
 
     # General eBay US: buyers search brand + product first, then qualify
     # with the attributes that narrow the match — model, size, colour,
