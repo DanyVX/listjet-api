@@ -125,11 +125,63 @@ _MODEL_STOP_WORDS = {
 _ATTR_SPEC_KEYS = ["Surface Finish", "Finish", "Material", "Color"]
 _ATTR_WORDS = ["primed", "painted", "chrome", "black", "textured", "unpainted", "powder coated"]
 
+# Promo junk that hurts eBay search ranking (Cassini penalises keyword
+# spam, and buyers don't search these words) — stripped before any title
+# composition. Distinct from _TITLE_NOISE_RE, which holds words that are
+# merely low-value; these are actively harmful.
+_PROMO_JUNK_RE = re.compile(
+    r'\b(l@@k|look|wow|hot|rare|must\s*see|nr|no\s*reserve|'
+    r'free\s*ship(ping)?|fast\s*ship(ping)?|cheap|sale|deal|bargain|'
+    r'best\s*(price|offer|deal)|amazing|awesome|beautiful|nice|great|'
+    r'a\+{1,3}|100%\s*(new|genuine|authentic))\b[!]*',
+    re.IGNORECASE,
+)
+
+# High-value item specifics for GENERAL eBay titles, in the order buyers
+# tend to qualify their searches ("iphone 13 case blue silicone",
+# "yoga mat 6mm extra thick"). Values are appended after brand/model/
+# product-type until the 80-char budget runs out.
+_GENERAL_SPEC_KEYS = [
+    "Model", "Model Number", "Type", "Size", "US Shoe Size", "Screen Size",
+    "Capacity", "Storage Capacity", "Color", "Colour", "Material", "Style",
+    "Compatible Model", "Compatible Brand", "Connectivity", "Wattage",
+    "Band Size", "Unit Quantity",
+]
+
+_SPEC_VALUE_JUNK = ("does not apply", "n/a", "na", "unknown", "unbranded",
+                    "various", "see description", "multicolor", "multi")
+
+
+def _seo_attributes(specifics: dict, limit: int = 3) -> list[str]:
+    """
+    Pull up to `limit` short, search-relevant attribute values from the
+    item specifics for a general-eBay title (size, colour, material,
+    capacity, ...). Long values and filler like "Does Not Apply" are
+    skipped — every character in the 80-char budget has to earn its place.
+    """
+    lower_map = {str(k).lower(): v for k, v in (specifics or {}).items()}
+    out, seen = [], set()
+    for key in _GENERAL_SPEC_KEYS:
+        v = str(lower_map.get(key.lower(), "")).strip()
+        if not v or len(v) > 20:
+            continue
+        if v.lower() in _SPEC_VALUE_JUNK:
+            continue
+        if v.lower() in seen:
+            continue
+        seen.add(v.lower())
+        out.append(v)
+        if len(out) >= limit:
+            break
+    return out
+
 
 def _clean_title_source(raw: str) -> str:
-    """Strip HTML/forbidden characters before parsing a title for SEO generation."""
+    """Strip HTML/forbidden characters and promo junk before parsing a
+    title for SEO generation."""
     t = _clean(raw)
     t = _TITLE_FORBIDDEN.sub(" ", t)
+    t = _PROMO_JUNK_RE.sub(" ", t)
     return re.sub(r" {2,}", " ", t).strip()
 
 
@@ -245,8 +297,14 @@ def _enrich_with_source_words(title: str, source: str, limit: int = 80) -> str:
     an identical title.
     """
     have = {w.lower().strip(".,") for w in title.split()}
+    # A composed year range ("2015-2017") already covers the individual
+    # years the supplier listed one by one — don't re-append them.
+    for token in list(have):
+        m = re.fullmatch(r'((?:19|20)\d{2})-((?:19|20)\d{2})', token)
+        if m:
+            have.update(str(y) for y in range(int(m.group(1)), int(m.group(2)) + 1))
     for raw_word in source.split():
-        word = raw_word.strip(".,")
+        word = raw_word.strip(".,/")
         bare = word.lower()
         if not bare or bare in have:
             continue
@@ -269,9 +327,14 @@ def generate_seo_title(raw_title: str, keyword: str, brand: str, specifics: dict
     than lightly rewording the supplier's own title. Works for any
     supplier/niche — nothing here assumes auto parts.
 
-    Field order (Year -> Brand -> Model -> Product type -> Position ->
-    Attribute) front-loads the terms buyers search first; slots that don't
-    apply to the item (no year, no vehicle position, ...) simply drop out.
+    Two compositions, chosen by the selected marketplace:
+      - eBay Motors:  Year -> Brand -> Model -> Part type -> Position ->
+        Attribute — fitment-first, the way parts buyers search.
+      - General eBay: Brand -> Model -> Product type -> up to three
+        high-value item specifics (size, colour, material, capacity, ...)
+        — brand/product-first, the way everyone else searches.
+    Slots that don't apply to the item simply drop out, and promo junk
+    ("WOW", "L@@K", "free shipping") is stripped before composition.
     The result is then enriched with any distinguishing words from the
     supplier's title that didn't make it in — sizes, wattages, colours,
     part codes — so generic products keep their specificity instead of
@@ -280,31 +343,44 @@ def generate_seo_title(raw_title: str, keyword: str, brand: str, specifics: dict
     title limit, truncating on a word boundary if needed.
     """
     source = _clean_title_source(raw_title)
+    motors = getattr(config, "SITE_ID", "US") == "eBayMotors"
 
-    year      = _extract_year(source)
-    # Position words are translated into vehicle terms ("left" -> "Driver
-    # Side"), which is wrong for anything that isn't a car part (e.g. a
-    # left-handed golf club) — only used when the eBay Motors site is
-    # selected. Generic products keep their own position words via the
-    # source-word enrichment below instead.
-    position  = _extract_position(source) if getattr(config, "SITE_ID", "US") == "eBayMotors" else ""
-    model     = _extract_model(source, brand)
-    attribute = _extract_attribute(source, specifics)
+    model = _extract_model(source, brand)
 
     part_type = (keyword or "").strip()
     if not part_type:
         # No configured keyword to fall back on — better than a blank slot.
         part_type = _TITLE_NOISE_RE.sub(" ", source)
-        part_type = re.sub(r'\b(19|20)\d{2}\b', " ", part_type)
+        if motors:
+            part_type = re.sub(r'\b(19|20)\d{2}\b', " ", part_type)
         part_type = re.sub(r"\s{2,}", " ", part_type).strip()
 
-    parts = [year, brand, model, _title_case_words(part_type), position, attribute]
+    if motors:
+        # Auto parts: buyers search fitment first — year range, vehicle
+        # make/model, then the part, its position on the vehicle, and
+        # finish. "Left"/"right" are translated into vehicle terms
+        # ("Driver Side"), which is only correct for car parts.
+        year      = _extract_year(source)
+        position  = _extract_position(source)
+        attribute = _extract_attribute(source, specifics)
+        parts = [year, brand, model, _title_case_words(part_type), position, attribute]
+    else:
+        # General eBay US: buyers search brand + product first, then
+        # qualify with the attributes that narrow the match — model,
+        # size, colour, material, capacity — pulled from the item
+        # specifics rather than guessed from the title. Years and
+        # vehicle-position words are NOT slotted here (a "2019" on a
+        # jacket is noise); anything genuinely distinguishing in the
+        # source title comes back via the enrichment pass below.
+        parts = [brand, model, _title_case_words(part_type)]
+        parts += _seo_attributes(specifics)
+
     title = " ".join(p.strip() for p in parts if p and p.strip())
     title = _dedupe_words(title)
     title = re.sub(r"\s{2,}", " ", title).strip()
 
     if not title:
-        title = _title_case_words(source) or "Replacement Part"
+        title = _title_case_words(source) or "Quality Item"
 
     title = _enrich_with_source_words(title, source)
 
