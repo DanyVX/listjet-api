@@ -1,27 +1,45 @@
 """
 ai_writer.py — AI-written listing copy (title + description text)
 ==================================================================
-One cheap LLM call per item produces an original, natural-sounding
+One small LLM call per item produces an original, natural-sounding
 80-character SEO title, an overview paragraph, and five key-point
 bullets — grounded ONLY in the facts we pass in (source title, item
 specifics, brand, condition) so nothing is invented.
 
+Providers (tried in order until one succeeds)
+---------------------------------------------
+  groq       — free tier, fast. GROQ_API_KEY
+  gemini     — free tier.       GEMINI_API_KEY
+  anthropic  — paid.            ANTHROPIC_API_KEY
+
+Set whichever keys you have; the chain skips providers with no key.
+Multiple keys per provider are supported as a comma-separated list
+(e.g. two keys from two separate legitimate projects) and are rotated
+round-robin; a key that rate-limits (429) is benched for the rest of
+the run and the next key/provider takes over.
+
+NOTE: keys must be yours to use — registering multiple accounts on a
+provider purely to multiply free-tier limits violates Groq's and
+Google's terms and tends to get all the keys banned at once. One key
+per provider with provider-level fallback is the reliable setup.
+
 Design rules
 ------------
-- OPTIONAL: enabled only when ANTHROPIC_API_KEY is set (and not
-  explicitly disabled via config ai.enabled=false or LISTJET_AI=off).
-  Without a key the pipeline behaves exactly as before.
-- NEVER load-bearing: any failure (timeout, quota, bad JSON) returns
-  None and the caller falls back to the heuristic title generator and
-  template description. A run cannot fail because of this module.
-- One call per item, small token budget: ~700 tokens in / ~400 out —
-  roughly $0.003 per listing on the default model.
+- OPTIONAL: enabled only when at least one key is set (and not
+  explicitly disabled via LISTJET_AI=off).
+- NEVER load-bearing: any failure (timeout, quota, bad JSON) falls
+  through the chain and finally returns None; the caller then uses the
+  heuristic title generator and templated description. A run cannot
+  fail because of this module.
 
 Env vars
 --------
-  ANTHROPIC_API_KEY   — enables AI copy when present
-  LISTJET_AI_MODEL    — model override (default claude-haiku-4-5)
-  LISTJET_AI          — set to "off"/"0" to force-disable even with a key
+  GROQ_API_KEY          — one or more keys, comma-separated
+  GEMINI_API_KEY        — one or more keys, comma-separated
+  ANTHROPIC_API_KEY     — one or more keys, comma-separated
+  LISTJET_AI_PROVIDERS  — provider order override (default "groq,gemini,anthropic")
+  LISTJET_AI_MODEL_GROQ / _GEMINI / _ANTHROPIC — per-provider model override
+  LISTJET_AI            — set to "off"/"0" to force-disable
 """
 
 from __future__ import annotations
@@ -33,24 +51,58 @@ import sys
 
 import requests
 
-_API_URL = "https://api.anthropic.com/v1/messages"
-_DEFAULT_MODEL = "claude-haiku-4-5"
 _TIMEOUT_S = 25
+
+_DEFAULT_MODELS = {
+    "groq":      "llama-3.3-70b-versatile",
+    "gemini":    "gemini-2.0-flash",
+    "anthropic": "claude-haiku-4-5",
+}
 
 # Same character set eBay forbids in titles as build._TITLE_FORBIDDEN —
 # kept local so this module stays importable standalone.
 _FORBIDDEN = re.compile(r'[<>*$%#;!?^_~`|\\{}\[\]"]')
 
+# Keys that returned 429/401 this run — skipped until the process ends.
+# The pipeline runs as a fresh subprocess per generation, so a benched
+# key is retried automatically on the next run.
+_benched: set[str] = set()
+# Round-robin cursor per provider.
+_cursor: dict[str, int] = {}
+
+
+def _keys(env_name: str) -> list[str]:
+    return [k.strip() for k in os.getenv(env_name, "").split(",") if k.strip()]
+
+
+_PROVIDER_KEYS = {
+    "groq":      lambda: _keys("GROQ_API_KEY"),
+    "gemini":    lambda: _keys("GEMINI_API_KEY"),
+    "anthropic": lambda: _keys("ANTHROPIC_API_KEY"),
+}
+
+
+def _provider_order() -> list[str]:
+    raw = os.getenv("LISTJET_AI_PROVIDERS", "groq,gemini,anthropic")
+    return [p.strip().lower() for p in raw.split(",")
+            if p.strip().lower() in _PROVIDER_KEYS]
+
 
 def enabled() -> bool:
-    """AI copy is on iff a key exists and it isn't explicitly disabled."""
+    """AI copy is on iff at least one provider key exists and it isn't
+    explicitly disabled."""
     if os.getenv("LISTJET_AI", "").strip().lower() in ("off", "0", "false", "no"):
         return False
-    return bool(os.getenv("ANTHROPIC_API_KEY", "").strip())
+    return any(_PROVIDER_KEYS[p]() for p in _provider_order())
 
 
 def _log(msg: str) -> None:
     print(f"  [AI] {msg}", file=sys.stderr)
+
+
+def _model(provider: str) -> str:
+    return os.getenv(f"LISTJET_AI_MODEL_{provider.upper()}",
+                     _DEFAULT_MODELS[provider])
 
 
 _SYSTEM = """You write eBay listing copy for a listing tool. You are given the
@@ -76,11 +128,118 @@ that are not stated. If little is known, write less specific copy rather than
 guessing."""
 
 
+# ════════════════════════════════════════════════════════════════════
+#  PER-PROVIDER CALLS  — each returns raw model text, or raises
+# ════════════════════════════════════════════════════════════════════
+
+class _RateLimited(Exception):
+    """Key exhausted (429) or rejected (401/403) — bench it, try the next."""
+
+
+def _call_groq(key: str, user_msg: str) -> str:
+    resp = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={"Authorization": f"Bearer {key}",
+                 "Content-Type": "application/json"},
+        json={
+            "model": _model("groq"),
+            "max_tokens": 500,
+            "temperature": 0.4,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": _SYSTEM},
+                {"role": "user", "content": user_msg},
+            ],
+        },
+        timeout=_TIMEOUT_S,
+    )
+    if resp.status_code in (401, 403, 429):
+        raise _RateLimited(str(resp.status_code))
+    resp.raise_for_status()
+    return resp.json()["choices"][0]["message"]["content"]
+
+
+def _call_gemini(key: str, user_msg: str) -> str:
+    resp = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{_model('gemini')}:generateContent",
+        headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+        json={
+            "system_instruction": {"parts": [{"text": _SYSTEM}]},
+            "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+            "generationConfig": {
+                "maxOutputTokens": 500,
+                "temperature": 0.4,
+                "responseMimeType": "application/json",
+            },
+        },
+        timeout=_TIMEOUT_S,
+    )
+    if resp.status_code in (401, 403, 429):
+        raise _RateLimited(str(resp.status_code))
+    # Google reports an invalid key as 400, not 401 — bench it too so a
+    # dead key doesn't cost a failed round-trip on every single item.
+    if resp.status_code == 400 and "api key" in resp.text.lower():
+        raise _RateLimited("400 invalid key")
+    resp.raise_for_status()
+    parts = resp.json()["candidates"][0]["content"]["parts"]
+    return "".join(p.get("text", "") for p in parts)
+
+
+def _call_anthropic(key: str, user_msg: str) -> str:
+    resp = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={"x-api-key": key,
+                 "anthropic-version": "2023-06-01",
+                 "content-type": "application/json"},
+        json={
+            "model": _model("anthropic"),
+            "max_tokens": 500,
+            "system": _SYSTEM,
+            "messages": [{"role": "user", "content": user_msg}],
+        },
+        timeout=_TIMEOUT_S,
+    )
+    if resp.status_code in (401, 403, 429):
+        raise _RateLimited(str(resp.status_code))
+    resp.raise_for_status()
+    return "".join(b.get("text", "") for b in resp.json().get("content", []))
+
+
+_CALLERS = {"groq": _call_groq, "gemini": _call_gemini, "anthropic": _call_anthropic}
+
+
+def _try_chain(user_msg: str) -> str | None:
+    """Walk providers/keys in order; return the first successful raw text."""
+    for provider in _provider_order():
+        keys = [k for k in _PROVIDER_KEYS[provider]() if k not in _benched]
+        if not keys:
+            continue
+        # Round-robin across this provider's live keys so multiple keys
+        # share the per-run load instead of hammering the first one.
+        start = _cursor.get(provider, 0) % len(keys)
+        for i in range(len(keys)):
+            key = keys[(start + i) % len(keys)]
+            _cursor[provider] = start + i + 1
+            try:
+                return _CALLERS[provider](key, user_msg)
+            except _RateLimited as exc:
+                _benched.add(key)
+                _log(f"{provider} key benched ({exc}) — trying next key/provider.")
+            except Exception as exc:  # noqa: BLE001 — keep walking the chain
+                _log(f"{provider} call failed ({type(exc).__name__}) — trying next.")
+                break  # transient provider issue: move on rather than burn every key
+    return None
+
+
+# ════════════════════════════════════════════════════════════════════
+#  PUBLIC API
+# ════════════════════════════════════════════════════════════════════
+
 def generate_listing_copy(raw_title: str, keyword: str, brand: str,
                           specifics: dict, condition: str) -> dict | None:
     """
     Return {"title": str, "overview": str, "bullets": [(heading, text), ...]}
-    or None if AI copy is disabled or the call fails for any reason.
+    or None if AI copy is disabled or every provider fails.
     """
     if not enabled():
         return None
@@ -95,31 +254,17 @@ def generate_listing_copy(raw_title: str, keyword: str, brand: str,
                       for k, v in list((specifics or {}).items())[:14]},
     }
 
+    text = _try_chain(json.dumps(facts))
+    if not text:
+        _log("all providers unavailable — using template copy.")
+        return None
+
     try:
-        resp = requests.post(
-            _API_URL,
-            headers={
-                "x-api-key": os.environ["ANTHROPIC_API_KEY"],
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
-            json={
-                "model": os.getenv("LISTJET_AI_MODEL", _DEFAULT_MODEL),
-                "max_tokens": 500,
-                "system": _SYSTEM,
-                "messages": [{"role": "user", "content": json.dumps(facts)}],
-            },
-            timeout=_TIMEOUT_S,
-        )
-        if resp.status_code != 200:
-            _log(f"copy call failed ({resp.status_code}) — using template copy.")
-            return None
-        text = "".join(b.get("text", "") for b in resp.json().get("content", []))
         # Tolerate a model that wraps the JSON in a fence despite instructions.
         m = re.search(r"\{.*\}", text, re.DOTALL)
         data = json.loads(m.group(0) if m else text)
-    except Exception as exc:  # noqa: BLE001 — must never break the pipeline
-        _log(f"copy call failed ({type(exc).__name__}) — using template copy.")
+    except Exception:  # noqa: BLE001 — must never break the pipeline
+        _log("unparseable AI response — using template copy.")
         return None
 
     title = _FORBIDDEN.sub(" ", str(data.get("title", ""))).strip()
