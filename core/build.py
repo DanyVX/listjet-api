@@ -519,6 +519,16 @@ def _extract_specifics(detail: Optional[dict]) -> dict:
     return csv_specifics, desc_specifics
 
 
+_VEHICLE_MAKES = [
+    "Honda", "Toyota", "Ford", "Chevrolet", "Chevy", "Dodge", "Nissan",
+    "Hyundai", "Kia", "Subaru", "Mazda", "BMW", "Mercedes", "Audi",
+    "Volkswagen", "VW", "Jeep", "Ram", "GMC", "Buick", "Cadillac",
+    "Lincoln", "Lexus", "Acura", "Infiniti", "Mitsubishi", "Volvo",
+    "Jaguar", "Land Rover", "Porsche", "Tesla", "Chrysler", "Pontiac",
+    "Saturn", "Oldsmobile", "Isuzu", "Scion", "Suzuki",
+]
+
+
 def _extract_brand(detail: Optional[dict], title: str) -> str:
     """Try to extract the brand/make from item specifics or title."""
     if detail:
@@ -526,16 +536,29 @@ def _extract_brand(detail: Optional[dict], title: str) -> str:
             if spec.get("name", "").lower() in ("brand", "make", "manufacturer"):
                 return _clean(spec.get("value", ""))
     # Fallback: first capitalised word in title that looks like a make
-    makes = [
-        "Honda", "Toyota", "Ford", "Chevrolet", "Chevy", "Dodge", "Nissan",
-        "Hyundai", "Kia", "Subaru", "Mazda", "BMW", "Mercedes", "Audi",
-        "Volkswagen", "VW", "Jeep", "Ram", "GMC", "Buick", "Cadillac",
-        "Lincoln", "Lexus", "Acura", "Infiniti", "Mitsubishi", "Volvo",
-        "Jaguar", "Land Rover", "Porsche", "Tesla", "Chrysler", "Pontiac",
-        "Saturn", "Oldsmobile", "Isuzu", "Scion", "Suzuki",
-    ]
-    for make in makes:
+    for make in _VEHICLE_MAKES:
         if make.lower() in title.lower():
+            return make
+    return ""
+
+
+def _extract_vehicle_make(source: str, specifics: dict) -> str:
+    """
+    Return the vehicle a part FITS (e.g. "Honda") — NOT the aftermarket
+    parts manufacturer eBay's Brand/Manufacturer aspect usually carries
+    for replacement parts (e.g. "Evan Fischer", "TYC", "Dorman", "Depo").
+    Buyers search auto parts by the vehicle they own, not by a generic
+    replacement-parts label, so this — not _extract_brand() — is what
+    should feed the Motors title's Brand slot and the description's
+    "Fits:" line.
+    """
+    specifics = specifics or {}
+    for key in ("Make", "Vehicle Make", "Compatible Make"):
+        v = str(specifics.get(key, "")).strip()
+        if v and v.lower() not in ("does not apply", "n/a", "unknown", ""):
+            return v
+    for make in _VEHICLE_MAKES:
+        if re.search(rf'\b{re.escape(make)}\b', source, re.IGNORECASE):
             return make
     return ""
 
@@ -720,6 +743,19 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     # the title text, since brand detection scans for known make names.
     brand = _extract_brand(detail, _clean(raw_title))
 
+    # The Brand slot used in the TITLE and description is not always the
+    # same thing as _extract_brand()'s result. On eBay Motors, sellers
+    # tag the "Brand" aspect with the aftermarket PARTS manufacturer
+    # (e.g. "Evan Fischer", "TYC") — but buyers search by the vehicle the
+    # part fits, not by a generic replacement-parts label. So on Motors,
+    # the title/description brand is the vehicle make instead; general
+    # eBay keeps the item's real brand, since that's what buyers do
+    # search there. The parts manufacturer, if any, still shows up in the
+    # Specifications table via desc_specifics — nothing is lost, it just
+    # isn't front-loaded into the title.
+    motors = getattr(config, "SITE_ID", "US") == "eBayMotors"
+    title_brand = _extract_vehicle_make(_clean_title_source(raw_title), desc_specifics) if motors else brand
+
     # ── Condition (needed before copy generation) ────────────────────
     cond_id    = _resolve_condition(detail)
     if cond_id not in config.VALID_COND:
@@ -732,12 +768,12 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     # AI failure — the heuristic SEO title and templated description
     # copy are used, exactly as before.
     ai_copy = ai_writer.generate_listing_copy(
-        raw_title, settings.get("keyword", ""), brand, desc_specifics, cond_label,
+        raw_title, settings.get("keyword", ""), title_brand, desc_specifics, cond_label,
     )
     if ai_copy:
         title = _fit_to_limit(_clean(ai_copy["title"]))
     else:
-        title = generate_seo_title(raw_title, settings.get("keyword", ""), brand, desc_specifics)
+        title = generate_seo_title(raw_title, settings.get("keyword", ""), title_brand, desc_specifics)
 
     # ── Seller Item ID (supplier's legacyItemId) ─────────────────────
     seller_item_id = str(
@@ -802,7 +838,7 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     # ── Description via describe.py ──────────────────────────────────
     html_desc = describe.build_description(
         title     = title,
-        brand     = brand,
+        brand     = title_brand,
         specifics = desc_specifics,
         condition = cond_label,
         overview  = ai_copy.get("overview") if ai_copy else None,
