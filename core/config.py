@@ -122,6 +122,8 @@ def _apply() -> None:
     g["SOURCE_SELLER"]  = get("supplier.seller_id", "")
 
     # Pricing (names preserved from v1)
+    g["PRICING_STRATEGY"] = str(get("pricing.strategy", "multiplier")).lower()
+    g["PRICE_MULTIPLIER"] = float(get("pricing.multiplier", 2.0))
     g["SALES_TAX_BUFFER"] = float(get("pricing.source_buffer", 1.00))
     g["PRICE_OFFSET"]     = float(get("pricing.price_offset", 0.30))
     g["AD_RATE"]          = float(get("pricing.ad_rate", 0.00))

@@ -126,6 +126,10 @@ class GenerateRequest(BaseModel):
     price_floor: float | None = Field(default=None, ge=0)
     price_ceiling: float | None = Field(default=None, ge=0)
     locked_items: list[str] | None = None
+    # Item ids the user explicitly chose to KEEP even though they were
+    # already listed before — the dedupe registry skips repeats by default,
+    # and the UI asks the user per item whether to keep or skip.
+    allow_duplicates: list[str] | None = Field(default=None, max_length=200)
 
 
 def _has_ebay_creds() -> bool:
@@ -433,7 +437,8 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
             return
         if status == "empty":
             yield sse({"type": "result", "data": {"status": "empty",
-                       "message": result.get("message", "No new items.")}})
+                       "message": result.get("message", "No new items."),
+                       "duplicates": result.get("duplicates", [])}})
             return
 
         yield sse({"type": "result", "data": _finalize_success(result)})
@@ -451,9 +456,14 @@ def _write_run_config(req: GenerateRequest, workdir: Path) -> Path:
     cfg: dict = {"supplier": {"seller_id": (req.seller or "").strip()}}
     if req.pricing:
         allowed = {"source_buffer", "price_offset", "ad_rate",
-                   "marketplace_fee", "other_deduction", "target_profit"}
-        cfg["pricing"] = {k: float(v) for k, v in req.pricing.items()
-                          if k in allowed}
+                   "marketplace_fee", "other_deduction", "target_profit",
+                   "multiplier"}
+        pricing_cfg = {k: float(v) for k, v in req.pricing.items()
+                       if k in allowed}
+        strategy = str(req.pricing.get("strategy", "")).lower()
+        if strategy in ("multiplier", "formula"):
+            pricing_cfg["strategy"] = strategy
+        cfg["pricing"] = pricing_cfg
     if req.site_id:
         cfg["store"] = {"site_id": req.site_id}
     cfg_path = workdir / "config.json"
@@ -506,6 +516,11 @@ def _build_cmd(req: GenerateRequest, account_id: str, item_ids: list[str],
         cmd += ["--price-ceiling", str(req.price_ceiling)]
     if req.locked_items:
         cmd += ["--locked-items", ",".join(req.locked_items)]
+    if req.allow_duplicates:
+        keep = [i.strip() for i in req.allow_duplicates
+                if _ITEM_ID_RE.match(str(i).strip())]
+        if keep:
+            cmd += ["--allow-duplicates", ",".join(keep)]
 
     return cmd, max_items
 
@@ -528,6 +543,7 @@ def _finalize_success(result: dict) -> dict:
         "supplier": result.get("supplier"),
         "validation": result.get("validation"),
         "pricing_summary": result.get("pricing_summary"),
+        "duplicates": result.get("duplicates", []),
         "listings": result.get("listings", []),
         "ebay_csv": {
             "filename": Path(result["ebay_csv"]).name if result.get("ebay_csv") else None,
@@ -590,7 +606,8 @@ def _run_generation(req: GenerateRequest, account_id: str, item_ids: list[str]) 
             # show verbatim, unlike an uncaught exception.
             raise HTTPException(422, "; ".join(str(e) for e in errors)[:500])
         if status == "empty":
-            return {"status": "empty", "message": result.get("message", "No new items.")}
+            return {"status": "empty", "message": result.get("message", "No new items."),
+                    "duplicates": result.get("duplicates", [])}
 
         return _finalize_success(result)
     finally:

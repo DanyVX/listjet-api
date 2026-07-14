@@ -61,7 +61,12 @@ DEFAULTS: dict = {
     },
 
     "pricing": {
-        # price = (source*source_buffer + offset) / divisor
+        # "multiplier": price = source × multiplier (simple, the default).
+        # "formula":    fee-calculator pricing using the fields below.
+        "strategy": "multiplier",
+        "multiplier": 2.0,           # 2.0 = double the source price
+
+        # formula strategy: price = (source*source_buffer + offset) / divisor
         # divisor = 1 - ad_rate - marketplace_fee - other_deduction - target_profit
         "source_buffer": 1.00,       # multiply supplier price (tax cushion etc.)
         "price_offset": 0.30,        # flat $ added to cost basis

@@ -513,6 +513,8 @@ def _pricing_config() -> dict:
                                                   liberis_rate / target_margin
     """
     return {
+        "strategy":      str(getattr(config, "PRICING_STRATEGY", "multiplier")),
+        "multiplier":    float(getattr(config, "PRICE_MULTIPLIER", 2.0)),
         "ebay_fee_rate": float(getattr(config, "EBAY_FEE", 0.1325)),
         "ad_rate":       float(getattr(config, "AD_RATE", 0.0)),
         "liberis_rate":  float(getattr(config, "LIBERIS", 0.0)),
@@ -705,8 +707,9 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
         if price_result and price_result["viable"]:
             listing_price = price_result["listing_price"]
         else:
-            # Fallback: 30% markup with $0.99 floor
-            listing_price = max(round(source_price * 1.30, 2), 0.99) if source_price else 9.99
+            # Fallback: apply the configured multiplier with a $0.99 floor
+            mult = max(1.0, float(getattr(config, "PRICE_MULTIPLIER", 2.0)))
+            listing_price = max(round(source_price * mult, 2), 0.99) if source_price else 9.99
         price_source = "automatic"
 
     # ── Description via describe.py ──────────────────────────────────
