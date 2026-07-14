@@ -353,18 +353,19 @@ def _enrich_with_source_words(title: str, source: str, limit: int = 80) -> str:
 
 
 def _motors_part_type_fallback(source: str, make: str, model: str, year: str,
-                               position: str, body_style: str) -> str:
+                               position: str, body_style: str, attribute: str) -> str:
     """
     Derive the Part Type slot from the raw title when no search keyword
     is available (item-number mode has no keyword field at all). Strips
     noise words AND everything this generator already extracts into its
-    own slot — year, make, model, position, body style — not just
-    generic filler.
+    own slot — year, make, model, position, body style, finish/attribute
+    — not just generic filler.
 
     Without stripping those, leftover fragments ("Honda Civic", "Coupe
-    Sedan", a dangling "-" left behind when a year range gets torn
-    apart) leak into Part Type and then duplicate the Year/Make/Model/
-    body-style segments when _compose_motors_title() joins everything.
+    Sedan", "Primed", a dangling "-" left behind when a year range gets
+    torn apart) leak into Part Type and then duplicate the Year/Make/
+    Model/body-style/attribute segments when _compose_motors_title()
+    joins everything together.
     """
     text = _TITLE_NOISE_RE.sub(" ", source)
     # Strip the exact extracted year token first (as one unit, so a
@@ -374,7 +375,7 @@ def _motors_part_type_fallback(source: str, make: str, model: str, year: str,
     if year:
         text = re.sub(re.escape(year), " ", text, flags=re.IGNORECASE)
     text = re.sub(r'\b(?:19|20)\d{2}\b', " ", text)
-    for phrase in (make, model, position, body_style):
+    for phrase in (make, model, position, body_style, attribute):
         for word in (phrase or "").split():
             text = re.sub(rf'\b{re.escape(word)}\b', " ", text, flags=re.IGNORECASE)
     # Collapse punctuation a removed word leaves stranded between spaces
@@ -457,7 +458,7 @@ def generate_seo_title(raw_title: str, keyword: str, brand: str, specifics: dict
         attribute  = _extract_attribute(source, specifics)
         body_style = _extract_body_style(source)
         if not part_type:
-            part_type = _motors_part_type_fallback(source, brand, model, year, position, body_style)
+            part_type = _motors_part_type_fallback(source, brand, model, year, position, body_style, attribute)
         part_type = _title_case_words(part_type)
         # Fixed template — no free-form enrichment pass afterwards, so the
         # locked format is never altered by appended source-title words.
