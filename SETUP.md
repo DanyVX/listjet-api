@@ -50,6 +50,30 @@ EBAY_CERT_ID=YourCertId-Goes-Here-xyz789
 
 That's it — tokens are fetched and refreshed automatically from here on.
 
+**Optional — AI-written titles & descriptions.** Add any of these keys
+and every listing gets an original, natural-language title and
+description written from the item's real specifics (instead of the
+built-in heuristic/template copy). Providers are tried in order —
+free tiers first — and any failure falls through to the next:
+
+```
+GROQ_API_KEY=gsk_...          # free tier — console.groq.com
+GEMINI_API_KEY=AIza...        # free tier — aistudio.google.com
+ANTHROPIC_API_KEY=sk-ant-...  # paid — ~$0.003/listing
+# Optional:
+# LISTJET_AI_PROVIDERS=groq,gemini,anthropic   (order override)
+# LISTJET_AI_MODEL_GROQ / _GEMINI / _ANTHROPIC (model overrides)
+# LISTJET_AI=off                               (disable without removing keys)
+```
+
+Multiple keys per provider are accepted comma-separated and rotated;
+a key that rate-limits is benched for the rest of the run. Note: the
+keys must be yours — multiple accounts registered on one provider just
+to multiply free limits violates Groq's and Google's terms and risks
+all of them being banned. Also note Google may use free-tier Gemini
+inputs for training. If every provider fails, that item silently falls
+back to the built-in copy — a run never breaks because of the AI.
+
 ## 5. Configure your business
 
 ```bash
