@@ -86,6 +86,10 @@ def parse_args() -> argparse.Namespace:
                    help="Clamp every listing price to at least this amount")
     p.add_argument("--price-ceiling", type=float, default=None,
                    help="Clamp every listing price to at most this amount")
+    p.add_argument("--allow-duplicates", default="",
+                   help="Comma-separated item ids the user explicitly chose to "
+                        "keep even though they were already listed before "
+                        "(the dedupe registry would otherwise skip them)")
     p.add_argument("--locked-items", default="",
                    help="Comma-separated item ids to exclude from bulk price "
                         "adjustments (their price — manual or automatic — is left as-is)")
@@ -239,6 +243,8 @@ def settings_from_args() -> dict:
         "min_price_floor": ARGS.price_floor,
         "max_price_ceiling": ARGS.price_ceiling,
         "locked_items":    locked_items,
+        "allow_duplicates": {x.strip().upper() for x in
+                             (ARGS.allow_duplicates or "").split(",") if x.strip()},
     }
 
 
@@ -367,7 +373,9 @@ def search_and_filter(settings: dict) -> list:
         return []
     dedupe.load()
     account_id = settings.get("account_id") or ""
+    allow_dups = settings.get("allow_duplicates") or set()
     new_summaries, skipped = [], 0
+    duplicates: list[dict] = []
     excl = getattr(config, "EXCLUDE_TITLE_KEYWORDS", [])
     for summary in summaries:
         seller_id = str(summary.get("legacyItemId") or summary.get("itemId") or "").strip()
@@ -375,14 +383,20 @@ def search_and_filter(settings: dict) -> list:
         if excl and any(x in title_l for x in excl):
             skipped += 1
             continue
-        if dedupe.is_seen(seller_id, account_id=account_id):
+        if dedupe.is_seen(seller_id, account_id=account_id) and seller_id.upper() not in allow_dups:
             skipped += 1
+            # Surface who got skipped so the UI can ask the user whether
+            # they want to keep any of these on a re-run.
+            if len(duplicates) < 100:
+                duplicates.append({"item_id": seller_id,
+                                   "title": (summary.get("title") or "")[:120]})
             continue
         new_summaries.append(summary)
     if skipped:
         log(f"[main] {skipped} item(s) skipped (seen or excluded).")
     log(f"[main] {len(new_summaries)} new item(s) to process.\n")
     emit("stage", stage="searching", status="done", found=len(new_summaries), skipped=skipped)
+    settings["_duplicates_skipped"] = duplicates
     return new_summaries
 
 
@@ -396,16 +410,22 @@ def items_from_ids(settings: dict) -> list:
     emit("stage", stage="searching", status="start", label="Checking your item numbers")
     dedupe.load()
     account_id = settings.get("account_id") or ""
+    allow_dups = settings.get("allow_duplicates") or set()
     fresh, already_listed = [], 0
+    duplicates: list[dict] = []
     for iid in settings["item_ids"][: max(1, settings.get("max_items", 50))]:
-        if dedupe.is_seen(iid, account_id=account_id):
+        if dedupe.is_seen(iid, account_id=account_id) and iid.upper() not in allow_dups:
             already_listed += 1
+            record = dedupe.get_record(iid, account_id=account_id)
+            if len(duplicates) < 100:
+                duplicates.append({"item_id": iid, "title": record.get("title", "")})
             continue
         fresh.append({"legacyItemId": iid})
     if already_listed:
         log(f"[main] {already_listed} item number(s) skipped — already listed previously.")
     log(f"[main] {len(fresh)} item number(s) to process.\n")
     emit("stage", stage="searching", status="done", found=len(fresh), skipped=already_listed)
+    settings["_duplicates_skipped"] = duplicates
     return fresh
 
 
@@ -478,7 +498,8 @@ def main() -> None:
             else:
                 message = "No new items found (all seen or no results)."
             if JSON_MODE:
-                print_json({"status": "empty", "message": message})
+                print_json({"status": "empty", "message": message,
+                            "duplicates": settings.get("_duplicates_skipped", [])})
                 emit("complete", status="empty")
             else:
                 log(f"\n[main] {message}\n")
@@ -548,6 +569,7 @@ def main() -> None:
                 "supplier": config.SOURCE_SELLER or "multiple sellers",
                 "validation": validation,
                 "pricing_summary": pricing_summary,
+                "duplicates": settings.get("_duplicates_skipped", []),
                 "listings": [
                     {
                         "row": i + 1,

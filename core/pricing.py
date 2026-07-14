@@ -37,6 +37,16 @@ from __future__ import annotations
 # ════════════════════════════════════════════════════════════════════
 
 DEFAULT_CONFIG = {
+    # Pricing strategy:
+    #   "multiplier" — listing price = supplier price × `multiplier`.
+    #                  Simple and predictable; the default (2× the source).
+    #   "formula"    — solve for a price that leaves `target_margin` after
+    #                  the full fee stack below (eBay-calculator style).
+    "strategy":          "multiplier",
+
+    # Used by the "multiplier" strategy. 2.0 = list at double the source price.
+    "multiplier":        2.0,
+
     # eBay Final Value Fee for Motors parts (most parts categories)
     # eBay charges 13.25% on sale price up to $7,500, then 2.35% above.
     # We conservatively use 13.25% for all items under $500.
@@ -116,6 +126,10 @@ def calculate(supplier_price: float, config: dict = None) -> dict:
     if sp <= 0:
         return _error(sp, cfg, f"supplier_price must be > 0, got {sp}")
 
+    # ── Strategy: simple source-price multiplier ─────────────────────
+    if str(cfg.get("strategy", "formula")).lower() == "multiplier":
+        return _calculate_multiplier(sp, cfg)
+
     # ── Validate config rates ────────────────────────────────────────
     total_deduction = cfg["ebay_fee_rate"] + cfg["ad_rate"] + cfg["liberis_rate"] + cfg["target_margin"]
     if total_deduction >= 1.0:
@@ -176,6 +190,55 @@ def calculate(supplier_price: float, config: dict = None) -> dict:
         "listing_price": listing_price,
         "supplier_cost": sp,
         "total_cost":    round(total_cost, 2),
+        "ebay_fee":      ebay_fee,
+        "ad_cost":       ad_cost,
+        "liberis_cut":   liberis_cut,
+        "net_profit":    net_profit,
+        "margin_pct":    margin_pct,
+        "viable":        True,
+        "reason":        "",
+        "config_used":   cfg,
+    }
+
+
+def _calculate_multiplier(sp: float, cfg: dict) -> dict:
+    """
+    "multiplier" strategy: listing price = supplier price × multiplier.
+
+    The fee breakdown is still computed at the resulting price so the
+    caller (and the user) can see what they'd actually keep — the fees
+    just don't feed back into the price itself.
+    """
+    import math
+
+    try:
+        mult = float(cfg.get("multiplier", 2.0))
+    except (TypeError, ValueError):
+        mult = 2.0
+    if mult <= 0:
+        return _error(sp, cfg, f"multiplier must be > 0, got {mult}")
+    if mult > cfg.get("max_multiplier", 10.0):
+        return _error(sp, cfg,
+            f"multiplier {mult:g}× exceeds the safety cap of "
+            f"{cfg['max_multiplier']:g}× — likely a typo.")
+
+    listing_price = math.ceil(sp * mult * 100) / 100
+    if listing_price < cfg["min_price"]:
+        return _error(sp, cfg,
+            f"Calculated price ${listing_price:.2f} < minimum ${cfg['min_price']:.2f}. "
+            f"Supplier price too low to list profitably.")
+
+    total_cost  = round(sp * (1 + cfg["tax_rate"]), 2)
+    ebay_fee    = round(listing_price * cfg["ebay_fee_rate"] + cfg["ebay_fixed_fee"], 2)
+    ad_cost     = round(listing_price * cfg["ad_rate"], 2)
+    liberis_cut = round(listing_price * cfg["liberis_rate"], 2)
+    net_profit  = round(listing_price - ebay_fee - ad_cost - liberis_cut - total_cost, 2)
+    margin_pct  = round((net_profit / listing_price) * 100, 2) if listing_price else 0.0
+
+    return {
+        "listing_price": listing_price,
+        "supplier_cost": sp,
+        "total_cost":    total_cost,
         "ebay_fee":      ebay_fee,
         "ad_cost":       ad_cost,
         "liberis_cut":   liberis_cut,
