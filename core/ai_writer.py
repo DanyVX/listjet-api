@@ -109,13 +109,18 @@ _SYSTEM = """You write eBay listing copy for a listing tool. You are given the
 supplier's raw listing title and the item's real specifics. Respond with ONLY a
 JSON object — no markdown fences, no commentary — with exactly these keys:
 
-  "title":    string, MAX 80 characters. A natural, original eBay search title
-              that tells the buyer exactly what the item is. Front-load brand,
-              model and product type, then the attributes buyers filter by
-              (size, color, material, capacity, count). Plain title case. No
-              promo words (WOW, RARE, L@@K, free shipping), no ALL CAPS words
-              unless they are model codes, no filler, no quotes or special
-              characters like <>*$%#;!?[]{}.
+  "title":    string, MAX 80 characters — and AIM FOR 60-80. Every unused
+              character is lost search traffic, so pack the title with real,
+              searchable facts (never filler). A natural, original eBay search
+              title that tells the buyer exactly what the item is. Front-load
+              brand, model and product type, then the attributes buyers filter
+              by (size, color, material, capacity, count, finish). For vehicle
+              parts, ALWAYS keep the fitment years from the input (e.g.
+              "2016-2021") and the position (Front/Rear, Driver/Passenger) —
+              parts buyers search by year first. Plain title case. No promo
+              words (WOW, RARE, L@@K, free shipping), no ALL CAPS words unless
+              they are model codes, no quotes or special characters like
+              <>*$%#;!?[]{}.
   "overview": string, 50-90 words. A factual, readable paragraph describing
               the item for the listing page. Confident retail tone, plain
               language, no hype.
@@ -126,6 +131,14 @@ HARD RULE: use ONLY facts present in the input. Never invent specifications,
 measurements, materials, compatibility, certifications or included accessories
 that are not stated. If little is known, write less specific copy rather than
 guessing."""
+
+
+def _system_prompt() -> str:
+    """Base prompt, plus optional operator style rules from the
+    LISTJET_AI_STYLE env var (e.g. 'Always mention the color first.')
+    so copy can be tuned without a code change."""
+    extra = os.getenv("LISTJET_AI_STYLE", "").strip()
+    return _SYSTEM + (f"\n\nAdditional style rules from the operator:\n{extra}" if extra else "")
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -147,7 +160,7 @@ def _call_groq(key: str, user_msg: str) -> str:
             "temperature": 0.4,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": _SYSTEM},
+                {"role": "system", "content": _system_prompt()},
                 {"role": "user", "content": user_msg},
             ],
         },
@@ -164,7 +177,7 @@ def _call_gemini(key: str, user_msg: str) -> str:
         f"https://generativelanguage.googleapis.com/v1beta/models/{_model('gemini')}:generateContent",
         headers={"x-goog-api-key": key, "Content-Type": "application/json"},
         json={
-            "system_instruction": {"parts": [{"text": _SYSTEM}]},
+            "system_instruction": {"parts": [{"text": _system_prompt()}]},
             "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
             "generationConfig": {
                 "maxOutputTokens": 500,
@@ -194,7 +207,7 @@ def _call_anthropic(key: str, user_msg: str) -> str:
         json={
             "model": _model("anthropic"),
             "max_tokens": 500,
-            "system": _SYSTEM,
+            "system": _system_prompt(),
             "messages": [{"role": "user", "content": user_msg}],
         },
         timeout=_TIMEOUT_S,

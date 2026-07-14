@@ -64,6 +64,9 @@ ANTHROPIC_API_KEY=sk-ant-...  # paid — ~$0.003/listing
 # LISTJET_AI_PROVIDERS=groq,gemini,anthropic   (order override)
 # LISTJET_AI_MODEL_GROQ / _GEMINI / _ANTHROPIC (model overrides)
 # LISTJET_AI=off                               (disable without removing keys)
+# LISTJET_AI_STYLE="..."                       (extra style rules appended to
+#                                               the copywriting prompt, e.g.
+#                                               "Always mention color first.")
 ```
 
 Multiple keys per provider are accepted comma-separated and rotated;
