@@ -504,6 +504,8 @@ def build_description(
     specifics: dict       = None,
     condition: str        = "New",
     position:  str        = None,
+    overview:  str        = None,
+    bullets:   list       = None,
 ) -> str:
     """
     Generate a complete eBay listing description in Swyft's HTML template format.
@@ -515,6 +517,10 @@ def build_description(
     specifics : Dict of item specifics from the eBay API (e.g. {"Material": "Plastic"}).
     condition : "New", "Used", "Refurbished", etc.
     position  : Optional placement badge (e.g. "Rear", "Front Left").
+    overview  : Optional per-item overview paragraph (e.g. AI-written) —
+                overrides the profile's templated overview when provided.
+    bullets   : Optional list of (heading, text) key points — overrides
+                the profile's templated Key Points when provided.
 
     Returns
     -------
@@ -556,9 +562,9 @@ def build_description(
 
     tech_rows    = _build_tech_table_v2(clean_specifics)
     interchange  = _build_interchange(clean_specifics, brand, compat)
-    overview_txt = profile["overview"]
+    overview_txt = (overview or "").strip() or profile["overview"]
     cards        = profile["cards"]
-    bullets      = profile["bullets"]
+    bullets      = bullets or profile["bullets"]
 
     # Facts strip — short chips summarising condition / brand / position
     fact_chips = [("Condition", condition, cond_colour)]

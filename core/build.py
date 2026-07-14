@@ -51,6 +51,7 @@ from datetime import datetime
 from typing import Optional
 
 import config
+import ai_writer
 import pricing
 import describe
 import search
@@ -719,8 +720,24 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     # the title text, since brand detection scans for known make names.
     brand = _extract_brand(detail, _clean(raw_title))
 
-    # ── Title (Phase 4: generated, not copied) ────────────────────────
-    title = generate_seo_title(raw_title, settings.get("keyword", ""), brand, desc_specifics)
+    # ── Condition (needed before copy generation) ────────────────────
+    cond_id    = _resolve_condition(detail)
+    if cond_id not in config.VALID_COND:
+        cond_id = "1000"
+    cond_label = _condition_label(cond_id)
+
+    # ── Title + description copy ─────────────────────────────────────
+    # AI-written when ANTHROPIC_API_KEY is configured (original, natural
+    # copy grounded in the item's real specifics); otherwise — or on any
+    # AI failure — the heuristic SEO title and templated description
+    # copy are used, exactly as before.
+    ai_copy = ai_writer.generate_listing_copy(
+        raw_title, settings.get("keyword", ""), brand, desc_specifics, cond_label,
+    )
+    if ai_copy:
+        title = _fit_to_limit(_clean(ai_copy["title"]))
+    else:
+        title = generate_seo_title(raw_title, settings.get("keyword", ""), brand, desc_specifics)
 
     # ── Seller Item ID (supplier's legacyItemId) ─────────────────────
     seller_item_id = str(
@@ -751,12 +768,6 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
         cat = str(detail["categoryId"]).strip()
     if not cat:
         cat = str(summary.get("categoryId", "")).strip()
-
-    # ── Condition ────────────────────────────────────────────────────
-    cond_id    = _resolve_condition(detail)
-    if cond_id not in config.VALID_COND:
-        cond_id = "1000"
-    cond_label = _condition_label(cond_id)
 
     # ── Photos ───────────────────────────────────────────────────────
     pics = _extract_photos(summary, detail)
@@ -794,6 +805,8 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
         brand     = brand,
         specifics = desc_specifics,
         condition = cond_label,
+        overview  = ai_copy.get("overview") if ai_copy else None,
+        bullets   = ai_copy.get("bullets") if ai_copy else None,
     )
 
     # ── Assemble row ─────────────────────────────────────────────────

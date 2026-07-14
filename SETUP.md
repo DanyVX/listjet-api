@@ -50,6 +50,21 @@ EBAY_CERT_ID=YourCertId-Goes-Here-xyz789
 
 That's it — tokens are fetched and refreshed automatically from here on.
 
+**Optional — AI-written titles & descriptions.** Add an Anthropic API key
+and every listing gets an original, natural-language title and description
+written from the item's real specifics (instead of the built-in
+heuristic/template copy):
+
+```
+ANTHROPIC_API_KEY=sk-ant-...
+# Optional: LISTJET_AI_MODEL=claude-haiku-4-5   (default)
+# Optional: LISTJET_AI=off                      (disable without removing the key)
+```
+
+Cost is roughly $0.003 per listing on the default model. If a call ever
+fails (quota, network), that item silently falls back to the built-in
+copy — a run never breaks because of the AI.
+
 ## 5. Configure your business
 
 ```bash
