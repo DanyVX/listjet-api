@@ -43,6 +43,8 @@ import re
 from collections import Counter
 from statistics import median
 
+import categories
+
 # ── Categories shown on the Project Health dashboard ──────────────────
 CATEGORIES = [
     "required_fields",
@@ -170,13 +172,16 @@ def run(rows: list, settings: dict | None = None) -> dict:
             ))
 
     # ── Category ──────────────────────────────────────────────────────
-    _PARENT_CATS = {"6030", "131090", "33637", "33561", "33557", "33644"}
+    # Data-driven: a category is only rejected when the bundled eBay
+    # taxonomy KNOWS it's a parent/root node. A confirmed leaf (e.g.
+    # Fenders 33644) or an id we haven't catalogued is left alone, so we
+    # never false-flag a valid leaf that eBay accepts on upload.
     for i, row in enumerate(rows, 1):
         item_id = row.get("_seller_item_id") or None
         cat = str(row.get("Category", "")).strip()
         if not cat:
             continue  # already flagged above
-        if cat in _PARENT_CATS:
+        if categories.is_parent(cat):
             issues.append(_issue(
                 f"parent_category:{i}", "critical", "category",
                 "Category is a parent/root ID, not a leaf category",

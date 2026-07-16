@@ -1,0 +1,17 @@
+{
+  "marketplace_id": "EBAY_US",
+  "category_tree_id": "0",
+  "generated_at": "",
+  "_note": "Bootstrap seed. Run `python core/build_taxonomy.py` with eBay credentials to replace this with the full eBay US category tree.",
+  "categories": {
+    "6030":   {"name": "eBay Motors", "parent": "", "leaf": false},
+    "131090": {"name": "Parts & Accessories", "parent": "6030", "leaf": false},
+    "33637":  {"name": "Car & Truck Parts & Accessories", "parent": "131090", "leaf": false},
+    "33561":  {"name": "Exterior Parts & Accessories", "parent": "33637", "leaf": false},
+    "33557":  {"name": "Interior Parts & Accessories", "parent": "33637", "leaf": false},
+    "262146": {"name": "Bumpers & Parts", "parent": "33561", "leaf": true},
+    "33640":  {"name": "Valances", "parent": "33561", "leaf": true},
+    "33644":  {"name": "Fenders", "parent": "33561", "leaf": true},
+    "50455":  {"name": "Splash Guards & Mud Flaps", "parent": "33561", "leaf": true}
+  }
+}

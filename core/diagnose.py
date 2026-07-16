@@ -38,13 +38,11 @@ import os
 import sys
 
 import config
+import categories
 
 
-# ── Known parent/root category IDs that eBay rejects (ErrorCode 107) ─────────
-_KNOWN_PARENT_CATS = {
-    "6030", "131090",   # eBay US root/parent IDs
-    "33637", "33561", "33557",   # US-site IDs (wrong under eBayMotors)
-}
+# Parent/root category detection is now data-driven via categories.is_parent()
+# (backed by the bundled eBay taxonomy) so it never mis-flags a valid leaf.
 
 # ── Valid ConditionID values ──────────────────────────────────────────────────
 _VALID_COND = config.VALID_COND
@@ -147,7 +145,7 @@ def diagnose_csv(path: str) -> bool:
             if not val:
                 issues.append(f"Row {i}: Category is empty.")
                 print(f"  [FAIL] Row {i}: Category is empty")
-            elif val in _KNOWN_PARENT_CATS:
+            elif categories.is_parent(val):
                 issues.append(f"Row {i}: Category {val} is a parent/root ID.")
                 print(f"  [FAIL] Row {i}: Category {val} is parent/root → ErrorCode 107")
             else:

@@ -99,6 +99,15 @@ DEFAULTS: dict = {
         "fallback_category": "",
     },
 
+    "description": {
+        # HTML listing-description theme: "dark" (default, high contrast),
+        # "light", or "slate". Sellers can also override individual colours.
+        "theme": "dark",
+        # Optional custom overrides — any of {background, text, accent} as
+        # hex colours. Empty = use the preset above as-is.
+        "colors": {},
+    },
+
     "output": {
         "dir_uploads": "output/uploads",     # eBay bulk-upload CSVs
         "dir_tracking": "output/tracking",   # your own pre-listing tracker
