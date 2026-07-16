@@ -55,6 +55,7 @@ import ai_writer
 import pricing
 import describe
 import search
+import categories
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -489,13 +490,8 @@ def generate_seo_title(raw_title: str, keyword: str, brand: str, specifics: dict
     return _fit_to_limit(title)
 
 
-def _best_category(keyword: str) -> str:
-    """Return the best eBay Motors category ID for a keyword."""
-    kw = keyword.lower()
-    for fragment, cat_id in config.KEYWORD_CATEGORY_MAP.items():
-        if fragment in kw:
-            return cat_id
-    return config.FALLBACK_CATEGORY
+# Category selection now lives in categories.resolve_category(), which also
+# prefers the source item's real eBay category and knows leaf vs. parent.
 
 
 def _resolve_condition(detail: Optional[dict]) -> str:
@@ -906,13 +902,26 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     custom_label = f"{getattr(config, 'SKU_PREFIX', 'LJ-')}{legacy_id}"
 
     # ── Category ─────────────────────────────────────────────────────
-    # Priority: keyword map first (verified leaf IDs confirmed by eBay),
-    # then source item's categoryId as fallback, then summary categoryId.
-    cat = _best_category(settings.get("keyword", ""))
-    if not cat and detail and detail.get("categoryId"):
-        cat = str(detail["categoryId"]).strip()
-    if not cat:
-        cat = str(summary.get("categoryId", "")).strip()
+    # Priority (see categories.resolve_category):
+    #   1. explicit keyword-map override (user intent)
+    #   2. the source eBay item's OWN category id — the most reliable
+    #      signal, since eBay already accepted the item under it
+    #   3. a title→leaf match against the bundled eBay taxonomy
+    #   4. the configured fallback category
+    # This fixes the old bug where a configured fallback overrode the
+    # item's real category in item-number mode, mis-categorising batches.
+    source_cat = ""
+    if detail and detail.get("categoryId"):
+        source_cat = str(detail["categoryId"]).strip()
+    if not source_cat:
+        source_cat = str(summary.get("categoryId", "")).strip()
+    cat = categories.resolve_category(
+        keyword=settings.get("keyword", ""),
+        title=title,
+        source_category_id=source_cat,
+        keyword_map=getattr(config, "KEYWORD_CATEGORY_MAP", {}),
+        fallback=getattr(config, "FALLBACK_CATEGORY", ""),
+    )
 
     # ── Photos ───────────────────────────────────────────────────────
     pics = _extract_photos(summary, detail)
@@ -952,6 +961,8 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
         condition = cond_label,
         overview  = ai_copy.get("overview") if ai_copy else None,
         bullets   = ai_copy.get("bullets") if ai_copy else None,
+        theme     = settings.get("description_theme") or getattr(config, "DESCRIPTION_THEME", None),
+        colors    = settings.get("description_colors") or getattr(config, "DESCRIPTION_COLORS", None),
     )
 
     # ── Assemble row ─────────────────────────────────────────────────
@@ -1249,11 +1260,12 @@ def _self_check_ebay(path: str, rows: list):
         if fmt != "FixedPriceItem":
             errors.append(f"Row {i}: Format='{fmt}' must be FixedPriceItem")
 
-        # Category check
+        # Category check — data-driven via the bundled eBay taxonomy, so a
+        # valid leaf (e.g. Fenders 33644) is never flagged as parent/root.
         cat_val = vrow.get("Category", "").strip()
         if not cat_val:
             errors.append(f"Row {i}: Category is empty → ErrorCode 107")
-        elif cat_val in ("33644", "6030", "131090", "33637", "33561", "33557"):
+        elif categories.is_parent(cat_val):
             errors.append(f"Row {i}: Category {cat_val} is a parent/root → ErrorCode 107")
 
         # ConditionID check

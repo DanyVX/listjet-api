@@ -45,6 +45,99 @@ def _auto_parts_mode() -> bool:
 
 
 # ═══════════════════════════════════════════════════════════════════
+#  DESCRIPTION THEMES
+#  Every colour in the template comes from a palette so sellers can pick
+#  a preset (dark is the default — the old light theme had visibility
+#  problems) or supply their own accent/background/text colours.
+# ═══════════════════════════════════════════════════════════════════
+
+DEFAULT_THEME = "dark"
+
+THEMES: dict[str, dict] = {
+    # High-contrast dark card — the new default. Reads clearly on eBay's
+    # white item page instead of washing out like the old light theme.
+    "dark": {
+        "card_bg": "#0f172a", "card_border": "#1e293b",
+        "heading": "#f8fafc", "text": "#cbd5e1", "body": "#cbd5e1",
+        "muted": "#94a3b8", "hairline": "#1e293b", "hairline2": "#233043",
+        "accent": "#2dd4bf", "accent2": "#14b8a6",
+        "chip_bg": "#1e293b", "chip_border": "#334155", "chip_text": "#e2e8f0",
+        "check_bg": "#134e4a", "panel_bg": "#1e293b", "panel_border": "#334155",
+        "cond_used": "#fbbf24", "cond_refurb": "#38bdf8",
+    },
+    # The original light card, kept for sellers who prefer it.
+    "light": {
+        "card_bg": "#ffffff", "card_border": "#e2e8f0",
+        "heading": "#0f172a", "text": "#334155", "body": "#475569",
+        "muted": "#94a3b8", "hairline": "#edf1f5", "hairline2": "#f1f5f9",
+        "accent": "#0f766e", "accent2": "#14b8a6",
+        "chip_bg": "#f8fafc", "chip_border": "#dde3ea", "chip_text": "#334155",
+        "check_bg": "#ecfdf5", "panel_bg": "#f8fafc", "panel_border": "#edf1f5",
+        "cond_used": "#b45309", "cond_refurb": "#0e7490",
+    },
+    # A softer, warmer dark — good middle ground / high contrast neutral.
+    "slate": {
+        "card_bg": "#1e293b", "card_border": "#334155",
+        "heading": "#f8fafc", "text": "#e2e8f0", "body": "#cbd5e1",
+        "muted": "#a8b3c4", "hairline": "#334155", "hairline2": "#3b4a61",
+        "accent": "#38bdf8", "accent2": "#0ea5e9",
+        "chip_bg": "#0f172a", "chip_border": "#475569", "chip_text": "#e2e8f0",
+        "check_bg": "#0c4a6e", "panel_bg": "#0f172a", "panel_border": "#475569",
+        "cond_used": "#fbbf24", "cond_refurb": "#7dd3fc",
+    },
+}
+
+_HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def _is_dark(hex_color: str) -> bool:
+    """Rough perceived-luminance test so custom colours pick sane defaults."""
+    h = hex_color.lstrip("#")
+    if len(h) == 3:
+        h = "".join(c * 2 for c in h)
+    try:
+        r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        return True
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 140
+
+
+def _safe_hex(value, fallback: str) -> str:
+    v = str(value or "").strip()
+    return v if _HEX_RE.match(v) else fallback
+
+
+def resolve_palette(theme: str | None = None, colors: dict | None = None) -> dict:
+    """
+    Return a full colour palette for build_description().
+
+    theme  : one of THEMES ("dark" default, "light", "slate").
+    colors : optional custom overrides — any of {background, text, accent}.
+             Start from the preset that matches the chosen darkness so the
+             derived greys/borders stay coherent, then apply the overrides.
+    """
+    base = dict(THEMES.get((theme or DEFAULT_THEME).lower(), THEMES[DEFAULT_THEME]))
+    colors = colors or {}
+    bg = colors.get("background")
+    text = colors.get("text")
+    accent = colors.get("accent")
+
+    if bg:
+        bg = _safe_hex(bg, base["card_bg"])
+        # Re-base off dark or light so chips/panels/hairlines read correctly.
+        base = dict(THEMES["dark"] if _is_dark(bg) else THEMES["light"])
+        base["card_bg"] = bg
+    if text:
+        t = _safe_hex(text, base["text"])
+        base["text"] = base["body"] = base["heading"] = t
+    if accent:
+        a = _safe_hex(accent, base["accent"])
+        base["accent"] = base["accent2"] = a
+
+    return base
+
+
+# ═══════════════════════════════════════════════════════════════════
 #  PART-TYPE KNOWLEDGE BASE
 #  Maps keyword fragments → (overview paragraph, 3 feature cards, bullet highlights)
 #  Add more part types here as you expand your inventory.
@@ -419,7 +512,7 @@ def _extract_compatibility(title: str, brand: str, specifics: dict) -> str:
     return compat
 
 
-def _build_tech_table_v2(specifics: dict) -> str:
+def _build_tech_table_v2(specifics: dict, pal: dict) -> str:
     """Build the Specifications table rows from item specifics."""
     # Priority keys to show first, in this order
     priority = [
@@ -432,11 +525,11 @@ def _build_tech_table_v2(specifics: dict) -> str:
     shown     = set()
 
     def _row(label, value, last=False):
-        border = "" if last else "border-bottom: 1px solid #f1f5f9;"
+        border = "" if last else f"border-bottom: 1px solid {pal['hairline2']};"
         return (
             f'<tr style="{border}">'
-            f'<td style="padding: 7px 0; color:#94a3b8;">{label}</td>'
-            f'<td style="padding: 7px 0; text-align: right; color:#0f172a; font-weight:600;">{value}</td>'
+            f'<td style="padding: 7px 0; color:{pal["muted"]};">{label}</td>'
+            f'<td style="padding: 7px 0; text-align: right; color:{pal["heading"]}; font-weight:600;">{value}</td>'
             f'</tr>'
         )
 
@@ -506,6 +599,8 @@ def build_description(
     position:  str        = None,
     overview:  str        = None,
     bullets:   list       = None,
+    theme:     str        = None,
+    colors:    dict       = None,
 ) -> str:
     """
     Generate a complete eBay listing description in Swyft's HTML template format.
@@ -521,6 +616,8 @@ def build_description(
                 overrides the profile's templated overview when provided.
     bullets   : Optional list of (heading, text) key points — overrides
                 the profile's templated Key Points when provided.
+    theme     : Colour preset — "dark" (default), "light", or "slate".
+    colors    : Optional custom overrides {background, text, accent}.
 
     Returns
     -------
@@ -528,6 +625,8 @@ def build_description(
     """
     if specifics is None:
         specifics = {}
+
+    pal = resolve_palette(theme, colors)
 
     # Strip C: prefix from API specifics keys if present
     clean_specifics = {}
@@ -554,13 +653,13 @@ def build_description(
     # Condition dot colour — muted, not the old traffic-light badges
     cond_lower = condition.lower()
     if "used" in cond_lower or "pre" in cond_lower:
-        cond_colour = "#b45309"
+        cond_colour = pal["cond_used"]
     elif "refurb" in cond_lower:
-        cond_colour = "#0e7490"
+        cond_colour = pal["cond_refurb"]
     else:
-        cond_colour = "#0f766e"
+        cond_colour = pal["accent"]
 
-    tech_rows    = _build_tech_table_v2(clean_specifics)
+    tech_rows    = _build_tech_table_v2(clean_specifics, pal)
     interchange  = _build_interchange(clean_specifics, brand, compat)
     overview_txt = (overview or "").strip() or profile["overview"]
     cards        = profile["cards"]
@@ -569,12 +668,12 @@ def build_description(
     # Facts strip — short chips summarising condition / brand / position
     fact_chips = [("Condition", condition, cond_colour)]
     if brand:
-        fact_chips.append(("Brand", brand, "#334155"))
+        fact_chips.append(("Brand", brand, pal["chip_text"]))
     if pos:
-        fact_chips.append(("Position", pos, "#334155"))
+        fact_chips.append(("Position", pos, pal["chip_text"]))
     chips_html = "".join(
-        f'<span style="display:inline-block; border:1px solid #dde3ea; border-radius:999px; '
-        f'padding:5px 14px; margin:0 8px 8px 0; font-size:12px; color:#334155; background:#f8fafc;">'
+        f'<span style="display:inline-block; border:1px solid {pal["chip_border"]}; border-radius:999px; '
+        f'padding:5px 14px; margin:0 8px 8px 0; font-size:12px; color:{pal["chip_text"]}; background:{pal["chip_bg"]};">'
         f'<span style="color:{color}; font-weight:700;">{label}</span> &nbsp;{value}</span>'
         for label, value, color in fact_chips
     )
@@ -582,9 +681,9 @@ def build_description(
     # Feature checklist — two-column list instead of a card grid
     features_html = "".join(
         f"""
-      <div style="flex: 1 1 260px; display:flex; gap:10px; align-items:flex-start; padding:12px 0; border-top:1px solid #edf1f5;">
-        <span style="flex:0 0 auto; width:20px; height:20px; border-radius:6px; background:#ecfdf5; color:#0f766e; font-size:12px; font-weight:700; display:flex; align-items:center; justify-content:center; margin-top:2px;">✓</span>
-        <span style="font-size:13.5px; line-height:1.55; color:#475569;"><strong style="color:#0f172a;">{heading}</strong> — {text}</span>
+      <div style="flex: 1 1 260px; display:flex; gap:10px; align-items:flex-start; padding:12px 0; border-top:1px solid {pal['panel_border']};">
+        <span style="flex:0 0 auto; width:20px; height:20px; border-radius:6px; background:{pal['check_bg']}; color:{pal['accent']}; font-size:12px; font-weight:700; display:flex; align-items:center; justify-content:center; margin-top:2px;">✓</span>
+        <span style="font-size:13.5px; line-height:1.55; color:{pal['body']};"><strong style="color:{pal['heading']};">{heading}</strong> — {text}</span>
       </div>"""
         for _emoji, heading, text in cards
     )
@@ -592,9 +691,9 @@ def build_description(
     # Highlights — numbered list instead of a dark bullet block
     highlights_html = "".join(
         f"""
-        <div style="display:flex; gap:10px; padding:9px 0; {"border-top:1px solid #f1f5f9;" if i else ""}">
-          <span style="flex:0 0 auto; font-size:12px; font-weight:700; color:#0f766e; width:18px;">{i+1:02d}</span>
-          <span style="font-size:13.5px; line-height:1.55; color:#334155;"><strong style="color:#0f172a;">{heading}:</strong> {text}</span>
+        <div style="display:flex; gap:10px; padding:9px 0; {"border-top:1px solid " + pal['hairline2'] + ";" if i else ""}">
+          <span style="flex:0 0 auto; font-size:12px; font-weight:700; color:{pal['accent']}; width:18px;">{i+1:02d}</span>
+          <span style="font-size:13.5px; line-height:1.55; color:{pal['text']};"><strong style="color:{pal['heading']};">{heading}:</strong> {text}</span>
         </div>"""
         for i, (heading, text) in enumerate(bullets)
     )
@@ -603,24 +702,24 @@ def build_description(
     # them (auto-parts fitment, part numbers). Omitted entirely — not shown
     # with filler text — for generic products.
     fits_line = (
-        f'<p style="margin:8px 0 0; font-size:13.5px; color:#64748b;">Fits: {compat}</p>'
+        f'<p style="margin:8px 0 0; font-size:13.5px; color:{pal["muted"]};">Fits: {compat}</p>'
         if compat else ""
     )
     interchange_box = (
-        f"""<div style="margin-top:26px; background:#f8fafc; border:1px solid #edf1f5; border-radius:10px; padding:16px 18px;">
-      <p style="margin:0 0 8px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#0f766e;">Compatibility &amp; Interchange</p>
-      <p style="margin:0; font-size:12.5px; color:#475569; font-family:'SFMono-Regular', Consolas, 'Courier New', monospace; line-height:1.6;">{interchange}</p>
+        f"""<div style="margin-top:26px; background:{pal['panel_bg']}; border:1px solid {pal['panel_border']}; border-radius:10px; padding:16px 18px;">
+      <p style="margin:0 0 8px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:{pal['accent']};">Compatibility &amp; Interchange</p>
+      <p style="margin:0; font-size:12.5px; color:{pal['body']}; font-family:'SFMono-Regular', Consolas, 'Courier New', monospace; line-height:1.6;">{interchange}</p>
     </div>"""
         if interchange else ""
     )
 
-    html = f"""<div style="font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 820px; margin: auto; color: #334155; background:#ffffff; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden;">
+    html = f"""<div style="font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 820px; margin: auto; color: {pal['text']}; background:{pal['card_bg']}; border: 1px solid {pal['card_border']}; border-radius: 14px; overflow: hidden;">
 
-  <div style="height:6px; background: linear-gradient(90deg, #0f766e 0%, #14b8a6 50%, #0f766e 100%);"></div>
+  <div style="height:6px; background: linear-gradient(90deg, {pal['accent']} 0%, {pal['accent2']} 50%, {pal['accent']} 100%);"></div>
 
   <div style="padding: 28px 30px 20px;">
-    <p style="margin:0 0 6px; font-size:11px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; color:#0f766e;">Product Listing</p>
-    <h1 style="margin:0; font-size:22px; line-height:1.35; color:#0f172a; font-weight:800;">{title}</h1>
+    <p style="margin:0 0 6px; font-size:11px; font-weight:700; letter-spacing:1.5px; text-transform:uppercase; color:{pal['accent']};">Product Listing</p>
+    <h1 style="margin:0; font-size:22px; line-height:1.35; color:{pal['heading']}; font-weight:800;">{title}</h1>
     {fits_line}
     <div style="margin-top:16px;">{chips_html}</div>
   </div>
@@ -629,12 +728,12 @@ def build_description(
 
     <div style="display:flex; flex-wrap:wrap; gap:28px; padding-top:6px;">
       <div style="flex: 1.3; min-width: 280px;">
-        <p style="margin:0 0 10px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#94a3b8; border-bottom:1px solid #edf1f5; padding-bottom:8px;">Overview</p>
-        <p style="font-size: 14px; line-height: 1.75; color: #475569; margin:0;">{overview_txt}</p>
+        <p style="margin:0 0 10px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:{pal['muted']}; border-bottom:1px solid {pal['panel_border']}; padding-bottom:8px;">Overview</p>
+        <p style="font-size: 14px; line-height: 1.75; color: {pal['body']}; margin:0;">{overview_txt}</p>
       </div>
 
       <div style="flex: 1; min-width: 240px;">
-        <p style="margin:0 0 10px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#94a3b8; border-bottom:1px solid #edf1f5; padding-bottom:8px;">Specifications</p>
+        <p style="margin:0 0 10px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:{pal['muted']}; border-bottom:1px solid {pal['panel_border']}; padding-bottom:8px;">Specifications</p>
         <table style="width: 100%; font-size: 13px; border-collapse: collapse;">
           <tbody>
             {tech_rows}
@@ -644,7 +743,7 @@ def build_description(
     </div>
 
     <div style="margin-top:26px;">
-      <p style="margin:0 0 4px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#94a3b8; border-bottom:1px solid #edf1f5; padding-bottom:8px;">What's Included</p>
+      <p style="margin:0 0 4px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:{pal['muted']}; border-bottom:1px solid {pal['panel_border']}; padding-bottom:8px;">What's Included</p>
       <div style="display:flex; flex-wrap:wrap; gap:0 24px;">
         {features_html}
       </div>
@@ -653,13 +752,13 @@ def build_description(
     {interchange_box}
 
     <div style="margin-top:26px;">
-      <p style="margin:0 0 4px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:#94a3b8; border-bottom:1px solid #edf1f5; padding-bottom:8px;">Key Points</p>
+      <p style="margin:0 0 4px; font-size:11px; font-weight:700; letter-spacing:1.2px; text-transform:uppercase; color:{pal['muted']}; border-bottom:1px solid {pal['panel_border']}; padding-bottom:8px;">Key Points</p>
       {highlights_html}
     </div>
 
   </div>
 
-  <div style="border-top:1px solid #edf1f5; padding: 14px 30px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size: 11.5px; color: #94a3b8;">
+  <div style="border-top:1px solid {pal['panel_border']}; padding: 14px 30px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size: 11.5px; color: {pal['muted']};">
     <span>Inspected before shipping</span>
     <span>Ships promptly after payment</span>
   </div>

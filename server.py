@@ -76,6 +76,7 @@ _active_accounts_lock = asyncio.Lock()
 
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _ITEM_ID_RE = re.compile(r"^\d{9,19}$")
+_HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 app = FastAPI(title="ListJet API", version="1.0")
 
@@ -131,6 +132,11 @@ class GenerateRequest(BaseModel):
     # and the UI asks the user per item whether to keep or skip.
     allow_duplicates: list[str] | None = Field(default=None, max_length=200)
 
+    # ── Listing description theme ──────────────────────────────────
+    # "dark" (default), "light", or "slate"; optional custom colours.
+    description_theme: str | None = Field(default=None, pattern="^(dark|light|slate)$")
+    description_colors: dict | None = None
+
 
 def _has_ebay_creds() -> bool:
     if os.getenv("EBAY_APP_ID_1") and os.getenv("EBAY_CERT_ID_1"):
@@ -145,6 +151,38 @@ def _check_api_key(x_api_key: str) -> None:
     # attacker could use to brute-force the key one byte at a time.
     if API_KEY and not hmac.compare_digest(x_api_key or "", API_KEY):
         raise HTTPException(401, "Invalid API key")
+
+
+@app.on_event("startup")
+def _sync_taxonomy_on_startup() -> None:
+    """
+    Populate the full eBay category taxonomy once, in the background, when
+    the server has credentials. The app ships with a small bootstrap
+    category file so leaf/parent validation is correct out of the box; this
+    upgrades it to eBay's complete tree without any manual step in
+    production. No-op (keeps the bootstrap) when creds are missing, so local
+    dev and CI are unaffected.
+    """
+    if not _has_ebay_creds():
+        return
+
+    def _run() -> None:
+        try:
+            if str(CORE) not in sys.path:
+                sys.path.insert(0, str(CORE))
+            import categories as _categories  # noqa: PLC0415
+            if _categories.synced():
+                return  # full tree already bundled/synced
+            import build_taxonomy as _bt  # noqa: PLC0415
+            data = _bt.fetch_taxonomy("EBAY_US")
+            (CORE / "data").mkdir(parents=True, exist_ok=True)
+            _bt.OUTPUT_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            logger.info("taxonomy synced: %d categories", len(data.get("categories", {})))
+        except Exception:
+            logger.exception("taxonomy startup sync failed — continuing with bootstrap categories")
+
+    import threading
+    threading.Thread(target=_run, name="taxonomy-sync", daemon=True).start()
 
 
 @app.get("/health")
@@ -201,6 +239,10 @@ def item_preview(req: PreviewRequest, x_api_key: str = Header(default="")):
         }
 
     price = (detail.get("price") or {})
+    # Warn at add-time instead of surprising the user at generate-time — and
+    # surface *when/how* it was listed before so the seller can decide.
+    prior = _dedupe.get_record(req.item_id, account_id=account_id)
+    already_listed = bool(prior)
     return {
         "ok": True,
         "item_id": req.item_id,
@@ -209,8 +251,12 @@ def item_preview(req: PreviewRequest, x_api_key: str = Header(default="")):
         "currency": price.get("currency", "USD"),
         "image": (detail.get("image") or {}).get("imageUrl", ""),
         "seller": (detail.get("seller") or {}).get("username", ""),
-        # Warn at add-time instead of surprising the user at generate-time.
-        "already_listed": _dedupe.is_seen(req.item_id, account_id=account_id),
+        "already_listed": already_listed,
+        "prior_listing": {
+            "first_seen": prior.get("first_seen", ""),
+            "our_price": prior.get("our_price", 0.0) or 0.0,
+            "ebay_item_num": prior.get("ebay_item_num", ""),
+        } if already_listed else None,
     }
 
 
@@ -521,6 +567,16 @@ def _build_cmd(req: GenerateRequest, account_id: str, item_ids: list[str],
                 if _ITEM_ID_RE.match(str(i).strip())]
         if keep:
             cmd += ["--allow-duplicates", ",".join(keep)]
+
+    if req.description_theme:
+        cmd += ["--desc-theme", req.description_theme]
+    if req.description_colors:
+        # Only pass through the recognised hex overrides.
+        allowed_keys = {"background", "text", "accent"}
+        colors = {k: str(v) for k, v in req.description_colors.items()
+                  if k in allowed_keys and _HEX_RE.match(str(v))}
+        if colors:
+            cmd += ["--desc-colors", json.dumps(colors)]
 
     return cmd, max_items
 

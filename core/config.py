@@ -151,6 +151,10 @@ def _apply() -> None:
     # Categories — user-provided, generic
     g["KEYWORD_CATEGORY_MAP"] = dict(get("categories.keyword_map", {}) or {})
 
+    # Listing description theme (dark default) + optional custom colours.
+    g["DESCRIPTION_THEME"]  = get("description.theme", "dark")
+    g["DESCRIPTION_COLORS"] = dict(get("description.colors", {}) or {})
+
     # Output locations
     g["DIR_UPLOADS_NAME"]  = get("output.dir_uploads", "output/uploads")
     g["DIR_TRACKING_NAME"] = get("output.dir_tracking", "output/tracking")

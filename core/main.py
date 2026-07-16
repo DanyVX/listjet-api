@@ -93,6 +93,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--locked-items", default="",
                    help="Comma-separated item ids to exclude from bulk price "
                         "adjustments (their price — manual or automatic — is left as-is)")
+    # ── Listing description theme ─────────────────────────────────────
+    p.add_argument("--desc-theme", default="",
+                   help='HTML description theme: "dark" (default), "light", or "slate"')
+    p.add_argument("--desc-colors", default="",
+                   help='JSON object of custom description colours, e.g. '
+                        '\'{"background":"#0f172a","accent":"#2dd4bf","text":"#f8fafc"}\'')
     return p.parse_args()
 
 
@@ -109,6 +115,7 @@ import dedupe            # noqa: E402
 import build             # noqa: E402
 import diagnose          # noqa: E402
 import validate          # noqa: E402
+import categories        # noqa: E402
 from auth import EbayQuotaExhaustedError, EbayAuthError  # noqa: E402
 
 JSON_MODE = ARGS.json or ARGS.events
@@ -223,6 +230,15 @@ def settings_from_args() -> dict:
 
     locked_items = [x.strip() for x in (ARGS.locked_items or "").split(",") if x.strip()]
 
+    desc_colors = {}
+    if (ARGS.desc_colors or "").strip():
+        try:
+            parsed = json.loads(ARGS.desc_colors)
+            if isinstance(parsed, dict):
+                desc_colors = {str(k): str(v) for k, v in parsed.items()}
+        except (ValueError, TypeError):
+            desc_colors = {}
+
     return {
         "keyword":         (ARGS.keyword or "").strip(),
         "item_ids":        item_ids,
@@ -245,6 +261,8 @@ def settings_from_args() -> dict:
         "locked_items":    locked_items,
         "allow_duplicates": {x.strip().upper() for x in
                              (ARGS.allow_duplicates or "").split(",") if x.strip()},
+        "description_theme":  (ARGS.desc_theme or "").strip(),
+        "description_colors": desc_colors,
     }
 
 
@@ -364,6 +382,25 @@ def settings_interactive() -> dict:
 #  PIPELINE  (unchanged logic from v1 — proven code)
 # ─────────────────────────────────────────────────────────────────────
 
+def _duplicate_entry(item_id: str, title: str, record: dict) -> dict:
+    """
+    Build a rich duplicate descriptor for the UI so the seller is told
+    *when* and *how* an item was listed before — not just that it's a
+    repeat. record is the dedupe.get_record() row (may be empty).
+    """
+    return {
+        "item_id": item_id,
+        "title": (title or "")[:120],
+        # ISO date the item was first listed (from the dedupe registry).
+        "first_seen": (record or {}).get("first_seen", ""),
+        # The StartPrice we listed it at last time.
+        "our_price": (record or {}).get("our_price", 0.0) or 0.0,
+        # The live eBay item number from the prior upload, if merge.py
+        # recorded it (blank until then).
+        "ebay_item_num": (record or {}).get("ebay_item_num", ""),
+    }
+
+
 def search_and_filter(settings: dict) -> list:
     emit("stage", stage="searching", status="start",
          label=f"Searching {config.SOURCE_SELLER or 'supplier'} for “{settings.get('keyword','')}”")
@@ -385,11 +422,13 @@ def search_and_filter(settings: dict) -> list:
             continue
         if dedupe.is_seen(seller_id, account_id=account_id) and seller_id.upper() not in allow_dups:
             skipped += 1
-            # Surface who got skipped so the UI can ask the user whether
-            # they want to keep any of these on a re-run.
+            # Surface who got skipped AND when/how it was listed before, so
+            # the UI can tell the seller "listed on <date> at $X — eBay #Y"
+            # instead of just flagging it as a duplicate.
             if len(duplicates) < 100:
-                duplicates.append({"item_id": seller_id,
-                                   "title": (summary.get("title") or "")[:120]})
+                record = dedupe.get_record(seller_id, account_id=account_id)
+                duplicates.append(_duplicate_entry(
+                    seller_id, summary.get("title") or record.get("title", ""), record))
             continue
         new_summaries.append(summary)
     if skipped:
@@ -418,7 +457,7 @@ def items_from_ids(settings: dict) -> list:
             already_listed += 1
             record = dedupe.get_record(iid, account_id=account_id)
             if len(duplicates) < 100:
-                duplicates.append({"item_id": iid, "title": record.get("title", "")})
+                duplicates.append(_duplicate_entry(iid, record.get("title", ""), record))
             continue
         fresh.append({"legacyItemId": iid})
     if already_listed:
@@ -580,6 +619,8 @@ def main() -> None:
                         "price_source": r.get("_price_source", "automatic"),
                         "source_price": r.get("_source_price", 0.0),
                         "category": r.get("Category", ""),
+                        "category_name": categories.category_name(r.get("Category", "")),
+                        "description_html": r.get("Description", ""),
                         "image": (r.get("PicURL", "").split("|") or [""])[0],
                     }
                     for i, r in enumerate(rows)
