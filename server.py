@@ -57,7 +57,16 @@ if not API_KEY and not ALLOW_NO_AUTH:
         "set LISTJET_ALLOW_NO_AUTH=1 to explicitly run without auth (dev only).",
         file=sys.stderr,
     )
-MAX_ITEMS_CAP = int(os.getenv("LISTJET_MAX_ITEMS", "100"))
+# Hard operational ceiling on items-per-run, NOT plan enforcement — the
+# listjet-web /api/process-listings route is the actual source of truth
+# for plan limits (it atomically reserves against the caller's real
+# monthly/daily quota via reserve_listing_usage() before ever calling this
+# API, and sends the already-quota-correct amount as max_items). This cap
+# just stops a single subprocess run from being unbounded if that upstream
+# check is ever bypassed or misconfigured, so it's set to the highest
+# amount any plan should ever need in one run (Business: 3000/mo) rather
+# than an arbitrary small number.
+MAX_ITEMS_CAP = int(os.getenv("LISTJET_MAX_ITEMS", "3000"))
 TIMEOUT_S = int(os.getenv("LISTJET_TIMEOUT", "300"))
 
 # Cap how many pipeline subprocesses run at once. Each one is a real Python
@@ -100,7 +109,7 @@ class GenerateRequest(BaseModel):
     max_price: float | None = Field(default=None, ge=0)
     condition: str = Field(default="ANY", pattern="^(ANY|NEW|USED)$")
     quantity: int = Field(default=1, ge=1, le=999)
-    max_items: int = Field(default=25, ge=1, le=1000)
+    max_items: int = Field(default=25, ge=1, le=3000)
     location: str = Field(min_length=4, max_length=60)   # "City,ST"
     postal: str = Field(pattern=r"^\d{5}$")
     dispatch: int = Field(default=3, ge=0, le=30)
@@ -507,7 +516,7 @@ def _write_run_config(req: GenerateRequest, workdir: Path) -> Path:
         pricing_cfg = {k: float(v) for k, v in req.pricing.items()
                        if k in allowed}
         strategy = str(req.pricing.get("strategy", "")).lower()
-        if strategy in ("multiplier", "formula"):
+        if strategy in ("multiplier", "formula", "auto"):
             pricing_cfg["strategy"] = strategy
         cfg["pricing"] = pricing_cfg
     if req.site_id:
