@@ -42,6 +42,10 @@ DEFAULT_CONFIG = {
     #                  Simple and predictable; the default (2× the source).
     #   "formula"    — solve for a price that leaves `target_margin` after
     #                  the full fee stack below (eBay-calculator style).
+    #   "auto"       — same solve as "formula" today; reserved for when
+    #                  real post-sale profit reporting ships (not built
+    #                  yet — see listjet-web's Pricing tab "Auto" option).
+    #                  Anything other than "multiplier" takes this path.
     "strategy":          "multiplier",
 
     # Used by the "multiplier" strategy. 2.0 = list at double the source price.
