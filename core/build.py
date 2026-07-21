@@ -994,9 +994,15 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
     row["ShippingService-1:AdditionalCost"] = config.FIXED_SHIPPING_COST
     row["ShippingService-1:Priority"]       = "1"
     row["ReturnsAcceptedOption"]            = config.FIXED_RETURNS
-    row["ReturnsWithinOption"]              = config.FIXED_RETURNS_WITHIN
-    row["ShippingCostPaidByOption"]         = config.FIXED_RETURNS_PAID_BY
-    row["RefundOption"]                     = config.FIXED_REFUND_OPTION
+    if config.FIXED_RETURNS == "ReturnsAccepted":
+        row["ReturnsWithinOption"]          = config.FIXED_RETURNS_WITHIN
+        row["ShippingCostPaidByOption"]     = config.FIXED_RETURNS_PAID_BY
+        row["RefundOption"]                 = config.FIXED_REFUND_OPTION
+    else:
+        # No returns accepted — eBay expects the follow-on return fields blank.
+        row["ReturnsWithinOption"]          = ""
+        row["ShippingCostPaidByOption"]     = ""
+        row["RefundOption"]                 = ""
 
     # Item specifics (C: columns)
     row.update(csv_specifics)

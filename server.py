@@ -113,6 +113,10 @@ class GenerateRequest(BaseModel):
     location: str = Field(min_length=4, max_length=60)   # "City,ST"
     postal: str = Field(pattern=r"^\d{5}$")
     dispatch: int = Field(default=3, ge=0, le=30)
+    # Optional returns-policy override (else config defaults apply):
+    #   { accepted: bool, within: "Days_14|Days_30|Days_60", paid_by: "Seller|Buyer" }
+    # When accepted is false the follow-on return fields are dropped.
+    returns: dict | None = None
     # Optional pricing overrides (else config defaults apply)
     pricing: dict | None = None
     # Optional store/site override: "US" or "eBayMotors"
@@ -521,6 +525,18 @@ def _write_run_config(req: GenerateRequest, workdir: Path) -> Path:
         cfg["pricing"] = pricing_cfg
     if req.site_id:
         cfg["store"] = {"site_id": req.site_id}
+    if req.returns:
+        r = req.returns
+        returns_cfg: dict = {
+            "accepted": "ReturnsAccepted" if r.get("accepted", True) else "ReturnsNotAccepted",
+        }
+        within = str(r.get("within", "")).strip()
+        if within in ("Days_14", "Days_30", "Days_60"):
+            returns_cfg["within"] = within
+        paid_by = str(r.get("paid_by", "")).strip()
+        if paid_by in ("Seller", "Buyer"):
+            returns_cfg["paid_by"] = paid_by
+        cfg["returns"] = returns_cfg
     cfg_path = workdir / "config.json"
     cfg_path.write_text(json.dumps(cfg))
     return cfg_path
