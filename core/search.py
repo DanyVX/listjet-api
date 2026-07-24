@@ -603,7 +603,7 @@ def _build_filters(settings: dict) -> list[str]:
     if lo or hi:
         lo_val = lo if lo is not None else 0
         hi_val = hi if hi is not None else 999_999
-        filters.append(f"price:[{lo_val}..{hi_val}],priceCurrency:USD")
+        filters.append(f"price:[{lo_val}..{hi_val}],priceCurrency:{getattr(config, 'CURRENCY', 'USD')}")
 
     condition = settings.get("condition")
     if condition == "NEW":

@@ -44,7 +44,8 @@ DEFAULTS: dict = {
         "marketplace": "EBAY_US",
         "country": "US",
         "currency": "USD",
-        # "US" = general eBay, "eBayMotors" = parts & accessories site
+        # "US" = general eBay, "eBayMotors" = US parts & accessories site,
+        # "UK" = general eBay UK (ebay.co.uk)
         "site_id": "US",
     },
 
