@@ -29,8 +29,12 @@ def seed_database(csv_path):
                         dedupe.add_ebay_item_num(seller_id, ebay_num)
                         
                     inserted += 1
-                    
-        print(f"✅ Successfully injected {inserted} existing listings into seen_items.db!")
+
+        # mark_seen() batches writes in memory — nothing is actually saved
+        # to the registry until flushed. There's no natural per-run end
+        # point in this script the way main.py has, so flush explicitly.
+        dedupe.flush_all()
+        print(f"✅ Successfully injected {inserted} existing listings into the dedupe registry!")
         print("🛡️ Your bot is now fully protected against duplicating these items.\n")
 
     except FileNotFoundError:

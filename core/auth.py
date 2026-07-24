@@ -13,37 +13,50 @@ Public API
         one more call against that keyset. Raises EbayQuotaExhaustedError
         if every configured keyset has hit its daily limit.
 
-Why usage is tracked in a file, not just memory
-------------------------------------------------
+Why usage is tracked in Postgres, not a local file
+----------------------------------------------------
 server.py runs each /generate request as a brand-new `python main.py`
 subprocess (see server.py). An in-memory counter would reset on every
 single request and could never coordinate keyset usage *across* requests
-— every request would just re-pick keyset 0. Counts are persisted to
-config.EBAY_USAGE_FILE (a small JSON file) and updated under a file lock
-so concurrent subprocesses don't race and double-count a call.
+— every request would just re-pick keyset 0. This used to persist counts
+to a local JSON file under a file lock, which broke on Render's free tier
+(ephemeral filesystem — every redeploy wipes it, silently resetting usage
+counts early). Counts now live in Postgres (the same Supabase project the
+web app already uses), via a small atomic RPC function
+(pick_and_record_keyset — see supabase-migration-dedupe-registry.sql) that
+picks the least-used keyset under the cap and increments it in one
+transaction, so concurrent subprocesses still can't double-count a call.
 
 Internal flow
 -------------
     1. If EBAY_DIRECT_TOKEN is set, return it immediately (no rotation —
        a hardcoded token implies a single manually-managed app).
-    2. Otherwise, under a file lock: read today's usage counts, pick the
+    2. Otherwise, call the pick_and_record_keyset RPC: it picks the
        keyset with the lowest count that's still under
-       config.EBAY_DAILY_CALL_LIMIT, increment its count, write it back.
+       config.EBAY_DAILY_CALL_LIMIT and increments it, atomically.
     3. Return a cached token for that keyset (a 2-hour eBay OAuth token),
        fetching a new one via Client Credentials grant if expired/missing.
 
+If the Postgres credentials aren't configured or the call fails, keyset
+selection falls back to keyset 0 (fails open, same "never block
+generation over an internal accounting problem" principle as dedupe.py) —
+logged loudly so it's visible in Render logs.
+
 Dependencies
 ------------
-    config.py   — EBAY_KEYSETS, EBAY_DAILY_CALL_LIMIT, EBAY_USAGE_FILE,
-                   EBAY_DIRECT_TOKEN, OAUTH_URL
+    config.py   — EBAY_KEYSETS, EBAY_DAILY_CALL_LIMIT, EBAY_DIRECT_TOKEN,
+                   OAUTH_URL
     requests    — HTTP client (pip install requests)
+
+Env vars required
+------------------
+    SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY — same as dedupe.py
 """
 
 import base64
-import json
+import os
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -51,14 +64,15 @@ from urllib3.util.retry import Retry
 
 import config
 
-try:
-    import fcntl
-    _HAVE_FLOCK = True
-except ImportError:
-    # Windows has no fcntl. Local dev on Windows loses cross-process
-    # locking (fine — Render/production is Linux); rotation still works
-    # within a single process.
-    _HAVE_FLOCK = False
+_SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+_SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+_RPC_URL = f"{_SUPABASE_URL}/rest/v1/rpc/pick_and_record_keyset"
+_USAGE_TABLE_URL = f"{_SUPABASE_URL}/rest/v1/ebay_keyset_usage"
+_SUPABASE_HEADERS = {
+    "apikey": _SUPABASE_KEY,
+    "Authorization": f"Bearer {_SUPABASE_KEY}",
+    "Content-Type": "application/json",
+}
 
 
 class EbayQuotaExhaustedError(RuntimeError):
@@ -79,8 +93,8 @@ class EbayAuthError(RuntimeError):
 # Keyed by keyset index. Shared across all calls within a single process run.
 _token_cache: dict[int, dict] = {}
 
-_USAGE_FILE = Path(config.EBAY_USAGE_FILE)
-_LOCK_FILE = _USAGE_FILE.with_suffix(".lock")
+def _today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
 # ── Retry-enabled HTTP session ────────────────────────────────────────────────
@@ -100,73 +114,72 @@ def _make_session() -> requests.Session:
 _session: requests.Session = _make_session()
 
 
-# ── Usage tracking (shared across subprocesses via a JSON file) ─────────────
-def _today() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-
-def _read_usage() -> dict:
-    if not _USAGE_FILE.exists():
-        return {"date": _today(), "counts": {}}
-    try:
-        data = json.loads(_USAGE_FILE.read_text())
-    except (OSError, json.JSONDecodeError):
-        return {"date": _today(), "counts": {}}
-    if data.get("date") != _today():
-        # New day — every keyset's quota has reset.
-        return {"date": _today(), "counts": {}}
-    return data
-
-
-def _write_usage(data: dict) -> None:
-    _USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _USAGE_FILE.write_text(json.dumps(data))
-
-
+# ── Usage tracking (shared across subprocesses via Postgres) ────────────────
 def _select_and_record_keyset() -> int:
     """
     Pick the least-used keyset still under the daily cap, record one more
-    call against it, and return its index. File-locked so two subprocesses
-    running at the same time don't both grab the same "least used" slot.
+    call against it, and return its index. Delegates the whole
+    pick-and-increment to a single atomic Postgres function so concurrent
+    subprocesses (server.py spawns one per request) can't race and both
+    grab the same "least used" slot.
+
+    Falls back to keyset 0 if Postgres isn't configured or unreachable —
+    an internal accounting hiccup should never block a customer's
+    generation from running.
     """
     n = len(config.EBAY_KEYSETS)
-
-    _LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    lockf = open(_LOCK_FILE, "w")
+    if not (_SUPABASE_URL and _SUPABASE_KEY):
+        print("  [AUTH] WARNING: SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY not set — "
+              "keyset rotation disabled, always using keyset 0.")
+        return 0
     try:
-        if _HAVE_FLOCK:
-            fcntl.flock(lockf, fcntl.LOCK_EX)
-        try:
-            data = _read_usage()
-            counts = data["counts"]
-            order = sorted(range(n), key=lambda i: counts.get(str(i), 0))
-            for idx in order:
-                if counts.get(str(idx), 0) < config.EBAY_DAILY_CALL_LIMIT:
-                    counts[str(idx)] = counts.get(str(idx), 0) + 1
-                    data["counts"] = counts
-                    _write_usage(data)
-                    return idx
-            raise EbayQuotaExhaustedError(
-                f"All {n} eBay keyset(s) have reached the daily limit of "
-                f"{config.EBAY_DAILY_CALL_LIMIT} calls. Quota resets at "
-                "midnight UTC."
-            )
-        finally:
-            if _HAVE_FLOCK:
-                fcntl.flock(lockf, fcntl.LOCK_UN)
-    finally:
-        lockf.close()
+        resp = requests.post(
+            _RPC_URL,
+            headers=_SUPABASE_HEADERS,
+            json={
+                "p_date": _today(),
+                "p_n_keysets": n,
+                "p_daily_limit": config.EBAY_DAILY_CALL_LIMIT,
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        idx = resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        print(f"  [AUTH] WARNING: keyset accounting unavailable, defaulting to "
+              f"keyset 0 for this call. ({exc})")
+        return 0
+
+    if idx is None or idx < 0:
+        raise EbayQuotaExhaustedError(
+            f"All {n} eBay keyset(s) have reached the daily limit of "
+            f"{config.EBAY_DAILY_CALL_LIMIT} calls. Quota resets at "
+            "midnight UTC."
+        )
+    return idx
 
 
 def usage_snapshot() -> dict:
     """Return today's per-keyset call counts, for a /health-style endpoint."""
-    data = _read_usage()
     n = len(config.EBAY_KEYSETS)
+    counts = {}
+    if _SUPABASE_URL and _SUPABASE_KEY:
+        try:
+            resp = requests.get(
+                _USAGE_TABLE_URL,
+                headers=_SUPABASE_HEADERS,
+                params={"usage_date": f"eq.{_today()}", "select": "keyset_index,calls"},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            counts = {row["keyset_index"]: row["calls"] for row in resp.json()}
+        except (requests.RequestException, ValueError) as exc:
+            print(f"  [AUTH] WARNING: could not load usage snapshot: {exc}")
     return {
-        "date": data["date"],
+        "date": _today(),
         "limit_per_keyset": config.EBAY_DAILY_CALL_LIMIT,
         "keysets": [
-            {"index": i, "calls_today": data["counts"].get(str(i), 0)}
+            {"index": i, "calls_today": counts.get(i, 0)}
             for i in range(n)
         ],
     }

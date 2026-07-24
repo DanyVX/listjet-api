@@ -4,158 +4,223 @@ dedupe.py — Seen-items registry for eBay lister v6
 Solves the core problem: never generate a listing for an item
 that has already been listed or processed.
 
-Storage backend: SQLite  (seen_items.db, lives next to this script)
+Storage backend: Supabase Postgres (via the REST API), NOT local disk
+------------------------------------------------------------------------
+This used to be a local SQLite file (seen_items.db) sitting next to this
+script. That broke in production: the API runs on Render's free tier,
+which has an EPHEMERAL filesystem — every redeploy wipes local files, so
+every customer's "already listed" history silently reset to zero on every
+ship. Postgres (the same Supabase project the web app already uses for
+everything else) survives deploys, so this is now the source of truth.
 
-Why SQLite instead of seen_items.json
---------------------------------------
-  • Atomic writes — a crash mid-save cannot corrupt the database.
-    SQLite uses WAL (write-ahead log) so a partial write never leaves
-    the file in a broken state. The old JSON version could be wiped to
-    zero bytes by a power loss mid-write.
-  • Safe on multiple machines — if you copy the .db file to a second
-    machine, every write is still transactional.  Two processes can
-    read simultaneously without blocking each other.
-  • Scale — 100,000+ rows with instant is_seen() lookup via a PRIMARY KEY
-    index. The JSON version had to load the entire file into RAM on every
-    call and re-serialise it on every write. At 1,000 listings/day the
-    JSON file grows into the megabyte range; SQLite handles millions of
-    rows without any performance difference at human timescales.
-  • No external dependencies — sqlite3 is part of Python's standard
-    library on every platform (Windows, macOS, Linux).
+Performance: batched, not per-item
+-----------------------------------
+main.py calls is_seen() once per candidate item in a loop — for a 200-item
+batch that's 200 lookups per run. Doing each as its own network round trip
+would make every generation noticeably slower. Instead, the FIRST call for
+a given account_id in a process lifetime fetches that account's entire
+seen-set in ONE request and caches it in memory; every subsequent is_seen()
+/ get_record() call for that account is a plain dict lookup — zero network
+cost. Since server.py runs main.py as a fresh subprocess per generation,
+this cache is naturally scoped to exactly one run — never stale, never
+shared across customers.
 
-Schema
-------
-  seen_items table:
-    seller_item_id  TEXT  PRIMARY KEY   — supplier item ID (upper-cased)
-    first_seen      TEXT  NOT NULL      — UTC timestamp, ISO-8601
-    sku             TEXT  DEFAULT ''    — CustomLabel written into the CSV
-    title           TEXT  DEFAULT ''    — listing title (truncated to 120 chars)
-    our_price       REAL  DEFAULT 0.0   — the StartPrice written into the CSV
-    ebay_item_num   TEXT  DEFAULT ''    — filled in by merge.py after upload
+Writes (mark_seen) are also batched: new rows are queued in memory and
+flushed to Postgres in one bulk upsert, rather than one write per item.
+Two flush points bound how much could be lost if a run crashes instead of
+exiting normally:
+  1. Every FLUSH_EVERY marks, as a safety net during a long run.
+  2. update_stats() — already called by main.py at every normal exit path
+     (empty result, empty build, success), so no changes to main.py were
+     needed to wire this in.
 
-  runs table  (replaces the old "stats" block):
-    id              INTEGER PRIMARY KEY AUTOINCREMENT
-    run_at          TEXT    NOT NULL    — UTC timestamp of update_stats() call
-    total_processed INTEGER NOT NULL   — snapshot of seen_items row count
+Schema (see supabase-migration-dedupe-registry.sql)
+----------------------------------------------------
+  dedupe_seen_items table:
+    account_id      text NOT NULL DEFAULT ''
+    seller_item_id  text NOT NULL
+    first_seen      timestamptz NOT NULL DEFAULT now()
+    sku             text NOT NULL DEFAULT ''
+    title           text NOT NULL DEFAULT ''
+    our_price       numeric NOT NULL DEFAULT 0
+    ebay_item_num   text NOT NULL DEFAULT ''
+    PRIMARY KEY (account_id, seller_item_id)
 
-Public API  (identical to the JSON version — no callers need to change)
+Public API  (unchanged from the SQLite version — no callers need to change)
 ----------
-  is_seen(seller_item_id)                      → bool
-  mark_seen(seller_item_id, meta=None)         → None
-  add_ebay_item_num(seller_item_id, item_num)  → None
-  seen_count()                                 → int
-  all_seen_ids()                               → set[str]
-  get_record(seller_item_id)                   → dict  (or {} if not found)
-  update_stats()                               → None
-  load()                                       → None  (kept for compatibility)
-  save()                                       → None  (kept for compatibility)
-  reset(confirm=False)                         → None
+  is_seen(seller_item_id, account_id="")                    -> bool
+  mark_seen(seller_item_id, account_id="", meta=None)        -> None
+  add_ebay_item_num(seller_item_id, ebay_item_num, account_id="") -> None
+  seen_count(account_id=None)                                -> int
+  all_seen_ids(account_id="")                                -> set[str]
+  get_record(seller_item_id, account_id="")                  -> dict
+  update_stats()                                             -> None
+  load()                                                     -> None  (no-op)
+  save()                                                      -> None  (no-op)
+  reset(confirm=False)                                       -> None
 
-Migration
----------
-  Run migrate_to_sqlite.py once to import your existing seen_items.json.
-  After that, seen_items.json is no longer read or written.
+Env vars required
+------------------
+  SUPABASE_URL               — same project the web app uses
+  SUPABASE_SERVICE_ROLE_KEY  — bypasses RLS; this is a trusted backend
+                                service, never exposed to a browser
+
+If either is missing, dedupe fails OPEN (never blocks generation) rather
+than crashing the pipeline — every item is treated as "not seen before"
+and a warning is logged. That's a deliberate choice: a missing credential
+should degrade to "dedupe temporarily unavailable", not "nobody can
+generate listings".
 """
 
+from __future__ import annotations
+
 import os
-import sqlite3
 import threading
-from datetime import datetime
+import time
+from datetime import datetime, timezone
+from typing import Optional
 
-# ── Database path (same folder as this script) ───────────────────────────────
-_HERE   = os.path.dirname(os.path.abspath(__file__))
-DB_FILE = os.path.join(_HERE, "seen_items.db")
+import requests
 
-# ── Thread-local connection (one connection per thread, safe for multi-thread) ─
-_local = threading.local()
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_SERVICE_ROLE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
+_TABLE = "dedupe_seen_items"
+_REST_URL = f"{SUPABASE_URL}/rest/v1/{_TABLE}"
+
+_HEADERS = {
+    "apikey": SUPABASE_SERVICE_ROLE_KEY,
+    "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+    "Content-Type": "application/json",
+}
+
+# Flush queued writes at least this often during a long run, so a crash
+# mid-batch loses at most this many marks instead of the whole run.
+FLUSH_EVERY = 20
+
+# How long a cached account is trusted before re-fetching. main.py runs as
+# a fresh subprocess per generation (finishes well under this), so it only
+# ever pays for one fetch. server.py itself also calls get_record()
+# directly for the single-item preview endpoint — and unlike main.py, it's
+# a long-lived process, so without a TTL its cache could go stale for as
+# long as the server stays up. 30s bounds that staleness while still
+# batching a burst of preview calls (e.g. pasting a list of item numbers)
+# into one round trip instead of one per item.
+CACHE_TTL_SECONDS = 30
+
+_lock = threading.Lock()
+# {account_id: {SELLER_ITEM_ID: record_dict}} — populated lazily, one bulk
+# fetch per account, refreshed after CACHE_TTL_SECONDS.
+_cache: dict[str, dict[str, dict]] = {}
+_cache_loaded_at: dict[str, float] = {}
+# {account_id: [record_dict, ...]} — marks not yet written to Postgres.
+_pending: dict[str, list[dict]] = {}
+_configured = bool(SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY)
+
+
+def _configured_or_warn() -> bool:
+    if _configured:
+        return True
+    print("  [DEDUPE] WARNING: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY not set — "
+          "duplicate detection is disabled for this run (every item will be "
+          "treated as new).")
+    return False
+
+
+def _key(seller_item_id: str) -> str:
+    """Normalise a Seller Item ID to upper-case with whitespace stripped."""
+    return str(seller_item_id).strip().upper()
+
+
+def _acct(account_id: Optional[str]) -> str:
+    """Normalise an account id the same way across every call site."""
+    return str(account_id or "").strip()
+
+
+def _now() -> str:
+    """Current UTC time as an ISO-8601 string, for the first_seen column."""
+    return datetime.now(timezone.utc).isoformat()
 
 
 # ════════════════════════════════════════════════════════════════════
-#  CONNECTION + SCHEMA
+#  CACHE / FETCH
 # ════════════════════════════════════════════════════════════════════
 
-def _conn() -> sqlite3.Connection:
-    """
-    Return a thread-local SQLite connection, creating it if needed.
+def _load_account(account_id: str) -> dict[str, dict]:
+    """Return this account's seen-set as {SELLER_ITEM_ID: record}, fetching
+    (or re-fetching, past CACHE_TTL_SECONDS) at most once per window.
+    Any not-yet-flushed marks are re-merged in after a refresh so a slow
+    run spanning the TTL never "forgets" something it marked seen earlier
+    in the same run."""
+    age = time.monotonic() - _cache_loaded_at.get(account_id, -1e9)
+    if account_id in _cache and age < CACHE_TTL_SECONDS:
+        return _cache[account_id]
+    with _lock:
+        age = time.monotonic() - _cache_loaded_at.get(account_id, -1e9)
+        if account_id in _cache and age < CACHE_TTL_SECONDS:
+            return _cache[account_id]  # another thread refreshed it already
+        if not _configured_or_warn():
+            _cache[account_id] = {}
+            _cache_loaded_at[account_id] = time.monotonic()
+            return _cache[account_id]
+        try:
+            resp = requests.get(
+                _REST_URL,
+                headers=_HEADERS,
+                params={"account_id": f"eq.{account_id}", "select": "*"},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            rows = resp.json()
+            fresh = {r["seller_item_id"]: r for r in rows}
+            # Re-apply anything marked seen this run but not flushed yet —
+            # it isn't in Postgres yet, so the fetch above wouldn't include
+            # it; without this it would briefly vanish from is_seen().
+            for rec in _pending.get(account_id, []):
+                fresh.setdefault(rec["seller_item_id"], rec)
+            _cache[account_id] = fresh
+            _cache_loaded_at[account_id] = time.monotonic()
+        except (requests.RequestException, ValueError) as exc:
+            # Fail open — a network hiccup shouldn't block generation. Keep
+            # serving the previous cache if we had one rather than dropping
+            # to empty (which would look like every item is suddenly new).
+            print(f"  [DEDUPE] WARNING: could not refresh registry for account "
+                  f"'{account_id or '(default)'}' — using last-known data. "
+                  f"({exc})")
+            _cache.setdefault(account_id, {})
+            _cache_loaded_at[account_id] = time.monotonic()
+    return _cache[account_id]
 
-    WAL mode is enabled so concurrent readers never block each other and
-    a writer never blocks readers.  foreign_keys is on for correctness.
-    """
-    if not getattr(_local, "conn", None):
-        con = sqlite3.connect(DB_FILE, check_same_thread=False)
-        con.row_factory = sqlite3.Row          # rows act like dicts
-        con.execute("PRAGMA journal_mode=WAL") # crash-safe writes
-        con.execute("PRAGMA synchronous=NORMAL")  # safe + fast
-        con.execute("PRAGMA foreign_keys=ON")
-        _local.conn = con
-        _init_schema(con)
-    return _local.conn
 
-
-def _init_schema(con: sqlite3.Connection) -> None:
-    """Create tables if they don't exist yet. Safe to call on every startup."""
-    con.executescript("""
-        CREATE TABLE IF NOT EXISTS seen_items (
-            account_id      TEXT NOT NULL DEFAULT '',
-            seller_item_id  TEXT NOT NULL,
-            first_seen      TEXT NOT NULL,
-            sku             TEXT NOT NULL DEFAULT '',
-            title           TEXT NOT NULL DEFAULT '',
-            our_price       REAL NOT NULL DEFAULT 0.0,
-            ebay_item_num   TEXT NOT NULL DEFAULT '',
-            PRIMARY KEY (account_id, seller_item_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS runs (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
-            run_at          TEXT    NOT NULL,
-            total_processed INTEGER NOT NULL DEFAULT 0
-        );
-    """)
-    con.commit()
-    _migrate_legacy_schema(con)
-
-
-def _migrate_legacy_schema(con: sqlite3.Connection) -> None:
-    """
-    Upgrade a pre-multi-tenant database — where `seller_item_id` alone was
-    the PRIMARY KEY — to the (account_id, seller_item_id) composite key.
-
-    Why this matters: without an account_id, "seen" is a single GLOBAL set.
-    In a multi-tenant SaaS, that means the first paying customer who
-    searches a given supplier+keyword permanently exhausts it for every
-    other customer, who then silently get "no new items" for a supplier
-    they've never touched. Existing rows are preserved under
-    account_id='' (the same behaviour they always had), so nothing
-    previously marked seen becomes visible again — this only changes
-    behaviour for rows written *after* the migration.
-
-    Idempotent — a no-op once the table already has account_id.
-    """
-    cols = {row[1] for row in con.execute("PRAGMA table_info(seen_items)").fetchall()}
-    if "account_id" in cols:
+def _flush_account(account_id: str) -> None:
+    """Write every pending mark for this account to Postgres in one bulk
+    upsert. Safe to call with nothing pending (no-op)."""
+    rows = _pending.get(account_id)
+    if not rows or not _configured:
         return
-    con.executescript("""
-        ALTER TABLE seen_items RENAME TO seen_items_legacy;
-        CREATE TABLE seen_items (
-            account_id      TEXT NOT NULL DEFAULT '',
-            seller_item_id  TEXT NOT NULL,
-            first_seen      TEXT NOT NULL,
-            sku             TEXT NOT NULL DEFAULT '',
-            title           TEXT NOT NULL DEFAULT '',
-            our_price       REAL NOT NULL DEFAULT 0.0,
-            ebay_item_num   TEXT NOT NULL DEFAULT '',
-            PRIMARY KEY (account_id, seller_item_id)
-        );
-        INSERT INTO seen_items
-            (account_id, seller_item_id, first_seen, sku, title, our_price, ebay_item_num)
-        SELECT '', seller_item_id, first_seen, sku, title, our_price, ebay_item_num
-        FROM seen_items_legacy;
-        DROP TABLE seen_items_legacy;
-    """)
-    con.commit()
-    print("  [DEDUPE] Migrated seen_items to the per-account schema "
-          "(existing rows kept under the shared/global scope).")
+    try:
+        resp = requests.post(
+            _REST_URL,
+            headers={**_HEADERS, "Prefer": "resolution=ignore-duplicates,return=minimal"},
+            json=rows,
+            timeout=20,
+        )
+        resp.raise_for_status()
+        _pending[account_id] = []
+    except requests.RequestException as exc:
+        # Leave rows queued — the next flush (or update_stats() at the end
+        # of the run) will retry them. Worst case on a persistent outage:
+        # this run's new marks never save, which only means those specific
+        # items might be offered again next time — never a crash, never a
+        # false "already listed".
+        print(f"  [DEDUPE] WARNING: failed to save {len(rows)} seen item(s) "
+              f"for account '{account_id or '(default)'}' — will retry. ({exc})")
+
+
+def flush_all() -> None:
+    """Flush every account with pending writes. Called by update_stats(),
+    which main.py already invokes at every normal exit path."""
+    for account_id in list(_pending.keys()):
+        _flush_account(account_id)
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -167,38 +232,27 @@ def is_seen(seller_item_id: str, account_id: str = "") -> bool:
     Return True if this Seller Item ID has already been processed for the
     given account.
 
-    Lookup is a single indexed PRIMARY KEY read — O(log n) regardless of
-    how many rows are in the database.
-
     Parameters
     ----------
     seller_item_id : str
         Whitespace is stripped; comparison is case-insensitive (stored upper).
     account_id : str, optional
         Scopes the lookup to one customer/account. Leave blank for the
-        legacy single-tenant/global scope (CLI usage, single-account
-        deployments). In a multi-tenant deployment this MUST be passed —
-        otherwise one customer's search permanently blocks the same item
-        from ever appearing for any other customer.
-
-    Returns
-    -------
-    bool
+        legacy single-tenant/global scope (CLI usage). In the live
+        multi-tenant service this MUST be passed — otherwise one
+        customer's search permanently blocks the same item for every
+        other customer.
     """
-    key = _key(seller_item_id)
-    row = _conn().execute(
-        "SELECT 1 FROM seen_items WHERE account_id = ? AND seller_item_id = ?",
-        (_acct(account_id), key),
-    ).fetchone()
-    return row is not None
+    return _key(seller_item_id) in _load_account(_acct(account_id))
 
 
 def mark_seen(seller_item_id: str, account_id: str = "", meta: dict = None) -> None:
     """
     Record a Seller Item ID as processed for the given account.
 
-    If the (account_id, seller_item_id) pair is already in the database
-    this is a no-op — first_seen is never overwritten.
+    If the (account_id, seller_item_id) pair is already recorded this is a
+    no-op — first_seen is never overwritten (matches the previous SQLite
+    "INSERT OR IGNORE" behaviour via the upsert's ignore-duplicates mode).
 
     Parameters
     ----------
@@ -207,184 +261,143 @@ def mark_seen(seller_item_id: str, account_id: str = "", meta: dict = None) -> N
         See is_seen() — must match what was passed to is_seen() for the
         same customer, or dedupe silently stops working for them.
     meta : dict, optional
-        Accepted keys (all optional):
-            sku       : str   — CustomLabel / SKU used in the CSV
-            title     : str   — listing title
-            our_price : float — the StartPrice written into the CSV
+        Accepted keys (all optional): sku, title, our_price.
     """
-    key   = _key(seller_item_id)
-    acct  = _acct(account_id)
-    meta  = meta or {}
-    sku   = str(meta.get("sku",       "")).strip()
-    title = str(meta.get("title",     "")).strip()[:120]
-    price = float(meta.get("our_price", 0.0))
+    acct = _acct(account_id)
+    key = _key(seller_item_id)
+    cache = _load_account(acct)
+    if key in cache:
+        return  # already recorded — don't touch first_seen
 
-    _conn().execute(
-        """
-        INSERT OR IGNORE INTO seen_items
-            (account_id, seller_item_id, first_seen, sku, title, our_price, ebay_item_num)
-        VALUES (?, ?, ?, ?, ?, ?, '')
-        """,
-        (acct, key, _now(), sku, title, price),
-    )
-    _conn().commit()
+    meta = meta or {}
+    record = {
+        "account_id": acct,
+        "seller_item_id": key,
+        "first_seen": _now(),
+        "sku": str(meta.get("sku", "")).strip(),
+        "title": str(meta.get("title", "")).strip()[:120],
+        "our_price": float(meta.get("our_price", 0.0) or 0.0),
+        "ebay_item_num": "",
+    }
+    cache[key] = record  # visible to is_seen()/get_record() immediately
+    _pending.setdefault(acct, []).append(record)
+    if len(_pending[acct]) >= FLUSH_EVERY:
+        _flush_account(acct)
 
 
 def add_ebay_item_num(seller_item_id: str, ebay_item_num: str, account_id: str = "") -> None:
     """
     Store the live eBay Item Number for an already-recorded Seller Item ID.
-
-    Called by merge.py after upload confirmation.  Safe to call even if the
-    ID isn't in the database yet (prints a warning, does not crash).
-
-    Parameters
-    ----------
-    seller_item_id : str
-    ebay_item_num  : str
-    account_id : str, optional
-        Must match the account_id the item was originally marked seen
-        under, or the update silently matches zero rows.
+    Called by merge.py after upload confirmation (a standalone CLI tool,
+    not part of the live web-triggered pipeline).
     """
+    acct = _acct(account_id)
     key = _key(seller_item_id)
-    cur = _conn().execute(
-        "UPDATE seen_items SET ebay_item_num = ? WHERE account_id = ? AND seller_item_id = ?",
-        (str(ebay_item_num).strip(), _acct(account_id), key),
-    )
-    _conn().commit()
-    if cur.rowcount == 0:
-        print(f"  [DEDUPE] Warning: {key} not in database — can't store eBay item num.")
+    if not _configured_or_warn():
+        return
+    try:
+        resp = requests.patch(
+            _REST_URL,
+            headers={**_HEADERS, "Prefer": "return=representation"},
+            params={"account_id": f"eq.{acct}", "seller_item_id": f"eq.{key}"},
+            json={"ebay_item_num": str(ebay_item_num).strip()},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        if not resp.json():
+            print(f"  [DEDUPE] Warning: {key} not in database — can't store eBay item num.")
+        elif acct in _cache and key in _cache[acct]:
+            _cache[acct][key]["ebay_item_num"] = str(ebay_item_num).strip()
+    except requests.RequestException as exc:
+        print(f"  [DEDUPE] WARNING: could not store eBay item num for {key}: {exc}")
 
 
-def seen_count(account_id: str | None = None) -> int:
+def seen_count(account_id: Optional[str] = None) -> int:
     """
-    Return the number of Seller Item IDs recorded in the database.
+    Return the number of Seller Item IDs recorded.
 
     Pass account_id to scope the count to one customer; omit it (default)
-    for the total across every account, used for operational stats.
+    for the total across every account (an operational stat, not used for
+    per-customer logic).
     """
-    if account_id is None:
-        row = _conn().execute("SELECT COUNT(*) FROM seen_items").fetchone()
-    else:
-        row = _conn().execute(
-            "SELECT COUNT(*) FROM seen_items WHERE account_id = ?", (_acct(account_id),)
-        ).fetchone()
-    return row[0] if row else 0
+    if not _configured_or_warn():
+        return sum(len(v) for v in _cache.values())
+    try:
+        params = {"select": "seller_item_id"}
+        if account_id is not None:
+            params["account_id"] = f"eq.{_acct(account_id)}"
+        resp = requests.head(
+            _REST_URL,
+            headers={**_HEADERS, "Prefer": "count=exact"},
+            params=params,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        # Supabase returns the exact count in Content-Range, e.g. "0-0/42".
+        content_range = resp.headers.get("content-range", "")
+        return int(content_range.split("/")[-1]) if "/" in content_range else 0
+    except (requests.RequestException, ValueError):
+        return sum(len(v) for v in _cache.values())
 
 
 def all_seen_ids(account_id: str = "") -> set:
-    """
-    Return a set of all recorded Seller Item IDs (upper-cased) for one
-    account/scope.
-
-    At 1,000 listings/day for a year this is ~365,000 strings (~10 MB in RAM).
-    Acceptable for deduplication use.  If you ever need to handle millions of
-    rows, replace callers with is_seen() point-lookups instead.
-    """
-    rows = _conn().execute(
-        "SELECT seller_item_id FROM seen_items WHERE account_id = ?", (_acct(account_id),)
-    ).fetchall()
-    return {row[0] for row in rows}
+    """Return every recorded Seller Item ID (upper-cased) for one account."""
+    return set(_load_account(_acct(account_id)).keys())
 
 
 def get_record(seller_item_id: str, account_id: str = "") -> dict:
-    """
-    Return the full database record for a Seller Item ID, or {} if not found.
-
-    Returns
-    -------
-    dict with keys: account_id, seller_item_id, first_seen, sku, title,
-                    our_price, ebay_item_num
-    """
-    key = _key(seller_item_id)
-    row = _conn().execute(
-        "SELECT * FROM seen_items WHERE account_id = ? AND seller_item_id = ?",
-        (_acct(account_id), key),
-    ).fetchone()
-    return dict(row) if row else {}
+    """Return the full record for a Seller Item ID, or {} if not found."""
+    return _load_account(_acct(account_id)).get(_key(seller_item_id), {})
 
 
 def update_stats() -> None:
     """
-    Record a run timestamp and current item count in the runs table.
+    Flush every pending write for this run to Postgres, then log a summary.
 
-    Call this once at the end of each pipeline run (main.py already does this).
-    The runs table lets you audit how many items were processed per session.
+    main.py already calls this once at the end of every run (success,
+    empty-search, and empty-build paths all reach it) — that existing call
+    site is what makes this the natural place to guarantee a flush without
+    needing any changes to main.py.
     """
+    flush_all()
     count = seen_count()
-    _conn().execute(
-        "INSERT INTO runs (run_at, total_processed) VALUES (?, ?)",
-        (_now(), count),
-    )
-    _conn().commit()
-    print(f"  [DEDUPE] Stats saved — {count} total items in database.")
+    print(f"  [DEDUPE] Run complete — {count} total item(s) in the registry.")
 
 
 def reset(confirm: bool = False) -> None:
     """
-    Wipe ALL seen records and all run history.
-
-    A backup copy of the database file is made before wiping.
-    Requires confirm=True as a safety guard.
-
-    Parameters
-    ----------
-    confirm : bool
-        Must be True or nothing happens.
+    Wipe ALL seen records for every account. Admin/CLI use only — never
+    called from the live web-triggered pipeline. Requires confirm=True.
     """
     if not confirm:
         print("  [DEDUPE] reset() requires confirm=True. Nothing wiped.")
         return
+    if not _configured_or_warn():
+        return
+    try:
+        # PostgREST requires a filter on delete — "not.is.null" matches
+        # every row since account_id is NOT NULL by schema.
+        resp = requests.delete(
+            _REST_URL,
+            headers=_HEADERS,
+            params={"account_id": "not.is.null"},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        _cache.clear()
+        _pending.clear()
+        print("  [DEDUPE] Registry has been reset.")
+    except requests.RequestException as exc:
+        print(f"  [DEDUPE] WARNING: reset failed: {exc}")
 
-    # Close the thread-local connection before copying/replacing the file
-    con = getattr(_local, "conn", None)
-    if con:
-        con.close()
-        _local.conn = None
 
-    if os.path.exists(DB_FILE):
-        import shutil
-        backup = DB_FILE.replace(".db", "_backup.db")
-        shutil.copy2(DB_FILE, backup)
-        print(f"  [DEDUPE] Backed up database to {backup}")
-        os.remove(DB_FILE)
-
-    # Re-open and recreate schema
-    _init_schema(_conn())
-    print("  [DEDUPE] seen_items.db has been reset.")
-
-
-# ── Compatibility stubs (callers that call load() / save() still work) ────────
+# ── Compatibility stubs (callers that call load() / save() still work) ──────
 
 def load() -> None:
-    """
-    Compatibility stub — SQLite opens the connection on first use automatically.
-    Calling this is a no-op but will not raise an error.
-    """
-    _conn()   # ensure connection + schema exist
-
-
-def save() -> None:
-    """
-    Compatibility stub — every write in this module commits immediately.
-    Calling this is a no-op but will not raise an error.
-    """
+    """Compatibility stub — accounts are fetched lazily on first use. No-op."""
     pass
 
 
-# ════════════════════════════════════════════════════════════════════
-#  INTERNAL HELPERS
-# ════════════════════════════════════════════════════════════════════
-
-def _key(seller_item_id: str) -> str:
-    """Normalise a Seller Item ID to upper-case with whitespace stripped."""
-    return str(seller_item_id).strip().upper()
-
-
-def _acct(account_id: str | None) -> str:
-    """Normalise an account id the same way across every call site."""
-    return str(account_id or "").strip()
-
-
-def _now() -> str:
-    """Return current UTC time as an ISO-8601 string."""
-    return datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%S")
+def save() -> None:
+    """Compatibility stub — writes are flushed by update_stats(). No-op."""
+    pass
