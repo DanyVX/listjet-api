@@ -1181,18 +1181,30 @@ def save_ebay_csv(rows: list, settings: dict) -> str:
     _ensure_dirs()
     path = os.path.join(DIR_UPLOADS, f"ebay_upload_{slug}_{ts}.csv")
 
-    # Build column list — private keys stripped
+    all_cols = ebay_csv_columns(rows)
+    data = ebay_csv_bytes(rows, all_cols)
+
+    with open(path, "wb") as f:
+        f.write(data)
+
+    print(f"[build] eBay upload CSV → {path}  ({len(rows)} rows)")
+    _self_check_ebay(path, rows)
+    return path
+
+
+def ebay_csv_columns(rows: list) -> list[str]:
+    """Column order for a set of eBay File Exchange rows — matches v5
+    confirmed working format. Shared with the /revise-csv endpoint
+    (server.py) so a revise upload uses the exact same column layout as a
+    freshly generated one."""
     specific_cols = sorted({
         k for row in rows
         for k in row
         if k.startswith("C:")
     })
-
     has_cond = any("ConditionID" in row for row in rows)
     cond_col = ["ConditionID"] if has_cond else []
-
-    # Column order matches v5 confirmed working format
-    all_cols = (
+    return (
         config.BASE_COLS[:4]        # ACTION, CustomLabel, Category, Title
         + cond_col                  # ConditionID (before Description)
         + config.BASE_COLS[4:]      # Description, Format, Duration, StartPrice...
@@ -1201,25 +1213,25 @@ def save_ebay_csv(rows: list, settings: dict) -> str:
         + specific_cols
     )
 
-    BOM = b"\xef\xbb\xbf"
-    lines = []
-    # Header — unquoted (eBay requirement)
-    lines.append(BOM + (",".join(all_cols) + "\r\n").encode("utf-8"))
 
+def ebay_csv_bytes(rows: list, all_cols: list[str] | None = None) -> bytes:
+    """Serialize rows into eBay File Exchange CSV bytes: UTF-8 BOM, CRLF
+    line endings, unquoted header, all data cells quoted, ConditionID
+    placed after Title/before Description. The one place this format is
+    implemented — save_ebay_csv() (new listings) and the /revise-csv
+    endpoint (edited listings) both call this instead of each re-encoding
+    "what a valid eBay bulk CSV looks like"."""
+    if all_cols is None:
+        all_cols = ebay_csv_columns(rows)
+    BOM = b"\xef\xbb\xbf"
+    lines = [BOM + (",".join(all_cols) + "\r\n").encode("utf-8")]
     for row in rows:
         parts = [
             _qv_html(row.get(col, "")) if col == "Description" else _qv(row.get(col, ""))
             for col in all_cols
         ]
         lines.append((",".join(parts) + "\r\n").encode("utf-8"))
-
-    with open(path, "wb") as f:
-        for line in lines:
-            f.write(line)
-
-    print(f"[build] eBay upload CSV → {path}  ({len(rows)} rows)")
-    _self_check_ebay(path, rows)
-    return path
+    return b"".join(lines)
 
 
 # ═══════════════════════════════════════════════════════════════════

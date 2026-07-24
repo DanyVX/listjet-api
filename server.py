@@ -35,7 +35,7 @@ from dotenv import load_dotenv
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 load_dotenv()
@@ -300,6 +300,81 @@ def item_preview(req: PreviewRequest, x_api_key: str = Header(default="")):
             "ebay_item_num": prior.get("ebay_item_num", ""),
         } if already_listed else None,
     }
+
+
+# Identity/format-defining columns a revise upload must not change — see
+# the CSV live-edit locked-field policy in the multi-store plan. Any
+# other column (Title, Description, StartPrice, Quantity, PicURL,
+# shipping/returns, Location/PostalCode/Country, DispatchTimeMax) is
+# editable. C:* item-specifics columns are locked too — checked
+# separately below since it's a prefix match, not an exact column name.
+_LOCKED_REVISE_COLUMNS = {"CustomLabel", "Category", "Format", "Duration", "ConditionID"}
+
+
+def _is_locked_revise_column(col: str) -> bool:
+    return col in _LOCKED_REVISE_COLUMNS or col.startswith("C:")
+
+
+class ReviseCsvRow(BaseModel):
+    # The full original row exactly as it appeared in the generated CSV
+    # (column name -> value), including the dynamic Action(SiteID=...)
+    # column. Required (not just the edited fields) so this endpoint can
+    # verify locked fields weren't touched by diffing original vs edits
+    # itself — it never trusts the caller's own claim of what changed.
+    original: dict[str, str]
+    # Only the columns actually being changed.
+    edits: dict[str, str] = Field(default_factory=dict)
+
+
+class ReviseCsvRequest(BaseModel):
+    rows: list[ReviseCsvRow] = Field(min_length=1, max_length=200)
+
+
+@app.post("/revise-csv")
+def revise_csv(req: ReviseCsvRequest, x_api_key: str = Header(default="")):
+    """
+    Turn edited listing rows back into a ready-to-upload eBay bulk CSV
+    with Action=Revise. Locked (identity/format-defining) columns are
+    enforced HERE, not just hidden in the UI — a request that tries to
+    change one is rejected outright rather than silently ignored.
+    Stateless and ownership-agnostic by design: which run/rows a caller
+    is allowed to revise is the web app's job to check before calling
+    this, same as /generate's plan-quota enforcement lives in
+    listjet-web, not here.
+    """
+    _check_api_key(x_api_key)
+
+    if str(CORE) not in sys.path:
+        sys.path.insert(0, str(CORE))
+    import build as _build  # noqa: PLC0415
+
+    final_rows = []
+    for i, item in enumerate(req.rows):
+        original = dict(item.original)
+        edits = dict(item.edits)
+        for col, new_val in edits.items():
+            if _is_locked_revise_column(col) and str(original.get(col, "")) != str(new_val):
+                raise HTTPException(
+                    400,
+                    f"Row {i + 1}: '{col}' can't be changed via revise — it's an identity/format field. "
+                    "Regenerate the listing instead if it needs to change.",
+                )
+
+        merged = {**original, **edits}
+        action_key = next((k for k in merged if k.startswith("Action(")), None)
+        if not action_key:
+            raise HTTPException(400, f"Row {i + 1}: original row is missing its Action(...) column.")
+        merged[action_key] = "Revise"
+        final_rows.append(merged)
+
+    all_cols = _build.ebay_csv_columns(final_rows)
+    csv_bytes = _build.ebay_csv_bytes(final_rows, all_cols)
+
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="ebay_revise.csv"'},
+    )
 
 
 def _validate_generate_request(req: GenerateRequest, x_api_key: str) -> tuple[str, list[str]]:
