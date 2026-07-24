@@ -115,6 +115,20 @@ _TITLE_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_MOTORS_LEFTOVER_SYNONYMS_RE = re.compile(
+    r'\b(left|right|lh|rh|driver|passenger|truck)\b', re.IGNORECASE,
+)
+# ^ Words that indicate a concept the extractors already captured into its
+# own slot (position, body style), but might not be the exact word that
+# ended up in the composed slot text — the source can say "Left"/"LH"
+# while _extract_position() always composes the canonical "Driver Side",
+# or say "Truck" while _extract_body_style() only recognises "Pickup" (its
+# eBay-standard term). Left in the Part Type leftover text, these read as
+# confusing, redundant fragments ("...Headlight Left Housing...",
+# "...Bumper Cover Truck..."). Deliberately excludes "side" alone — a part
+# can legitimately be called "Side Mirror"/"Side Marker Light", so
+# stripping it unconditionally would eat real part-type words.
+
 _MODEL_STOP_WORDS = {
     "for", "fits", "fit", "new", "brand", "oem", "replacement", "capa",
     "certified", "genuine", "quality", "premium", "assembly", "unit",
@@ -379,6 +393,13 @@ def _motors_part_type_fallback(source: str, make: str, model: str, year: str,
     for phrase in (make, model, position, body_style, attribute):
         for word in (phrase or "").split():
             text = re.sub(rf'\b{re.escape(word)}\b', " ", text, flags=re.IGNORECASE)
+    # Also strip synonym words for position/body-style that the source may
+    # have used instead of the canonical word already stripped above (see
+    # _MOTORS_LEFTOVER_SYNONYMS_RE) — safe unconditionally, since any of
+    # these appearing at all means position/body_style already captured
+    # the concept, so a leftover match here is always redundant, never a
+    # legitimate part-type word.
+    text = _MOTORS_LEFTOVER_SYNONYMS_RE.sub(" ", text)
     # Collapse punctuation a removed word leaves stranded between spaces
     # (e.g. the "-" from a torn-apart year range).
     text = re.sub(r'(?<!\w)[-/](?!\w)', " ", text)
