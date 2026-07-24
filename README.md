@@ -12,7 +12,7 @@ shipping policy, your categories — all in one config file.
 2. **Scores confidence** on every match and skips anything with a missing
    price, missing images, or a weak keyword match — no listing is better
    than a wrong one
-3. **Deduplicates** against everything you've ever processed (SQLite
+3. **Deduplicates** against everything you've ever processed (Postgres
    registry, scoped per `--account-id` in multi-tenant deployments)
 4. **Prices** every item with your margin formula (fees, ads, profit target)
 5. **Generates** fresh, SEO-optimised titles and descriptions — not a

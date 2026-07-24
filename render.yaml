@@ -11,7 +11,17 @@ services:
         sync: false
       - key: EBAY_CERT_ID
         sync: false
+      # For more than one eBay keyset, add EBAY_APP_ID_1/EBAY_CERT_ID_1,
+      # _2, _3, ... in the Render dashboard the same way (see .env.example)
+      # — numbered keysets aren't fixed-count, so they aren't listed here.
       - key: LISTJET_API_KEY
         generateValue: true
       - key: LISTJET_CORS
         sync: false   # set to your Vercel domain, e.g. https://listjet.vercel.app
+      # REQUIRED — without these, duplicate detection and eBay keyset
+      # rotation both fail open/reset on every deploy (see core/dedupe.py
+      # and .env.example). Same Supabase project listjet-web already uses.
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false

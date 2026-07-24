@@ -121,11 +121,18 @@ class GenerateRequest(BaseModel):
     pricing: dict | None = None
     # Optional store/site override: "US" or "eBayMotors"
     site_id: str | None = Field(default=None, pattern="^(US|eBayMotors)$")
-    # Opaque per-customer identifier (the web app's Supabase user id).
-    # Used to scope the "seen items" dedupe registry so one customer's
-    # search doesn't silently mark items as unavailable for another
-    # customer sourcing the same supplier/keyword. Optional so the CLI /
-    # single-tenant deployments keep working without it.
+    # Opaque per-tenant identifier. Used to scope the "seen items" dedupe
+    # registry (and the one-generation-at-a-time guard below) so one
+    # tenant's search doesn't silently mark items as unavailable for
+    # another tenant sourcing the same supplier/keyword. Optional so the
+    # CLI / single-tenant deployments keep working without it.
+    #
+    # As of listjet-web's multi-store launch, this holds the *store's* id,
+    # not the customer's — each store gets its own isolated dedupe/guard
+    # scope, and a customer with several stores can run generations for
+    # more than one of them at the same time. Nothing here needed to
+    # change to support that: this field was always an opaque partition
+    # key, never assumed to be a user id.
     account_id: str | None = Field(default=None, max_length=128)
 
     # ── Pricing modes ──────────────────────────────────────────────
