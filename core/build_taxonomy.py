@@ -3,20 +3,22 @@ build_taxonomy.py — Generate the bundled eBay category taxonomy file
 =====================================================================
 Downloads eBay's *complete* category tree for a marketplace (default
 EBAY_US) via the Taxonomy API and flattens it into a compact JSON file
-that ships with the app:
+that ships with the app, one file per marketplace:
 
-    core/data/ebay_categories_us.json
+    core/data/ebay_categories_us.json   (EBAY_US)
+    core/data/ebay_categories_gb.json   (EBAY_GB)
 
-That file is what categories.py reads at runtime to (a) identify the
+Those files are what categories.py reads at runtime to (a) identify the
 right leaf category for a product and (b) tell a genuine leaf category
 apart from a parent/root node — so the upload-readiness validator stops
 false-flagging valid leaves (e.g. Fenders 33644) as "parent categories".
 
 Runtime never needs to call the Taxonomy API: the JSON is committed to
-the repo. Re-run this script whenever you want to refresh the tree (eBay
+the repo. Re-run this script whenever you want to refresh a tree (eBay
 changes categories a few times a year):
 
     cd core && python build_taxonomy.py            # EBAY_US
+    cd core && python build_taxonomy.py EBAY_GB
     cd core && python build_taxonomy.py EBAY_MOTORS
 
 Requires the same eBay OAuth credentials as the rest of the pipeline
@@ -55,7 +57,17 @@ _DEFAULT_TREE_URL = _TAXONOMY_BASE + "/get_default_category_tree_id"
 _TREE_URL = _TAXONOMY_BASE + "/category_tree/{tree_id}"
 
 DATA_DIR = Path(__file__).parent / "data"
-OUTPUT_FILE = DATA_DIR / "ebay_categories_us.json"
+OUTPUT_FILES = {
+    "EBAY_US": DATA_DIR / "ebay_categories_us.json",
+    "EBAY_GB": DATA_DIR / "ebay_categories_gb.json",
+}
+OUTPUT_FILE = OUTPUT_FILES["EBAY_US"]  # back-compat default for existing callers
+
+
+def output_file_for(marketplace_id: str) -> Path:
+    """Where a marketplace's synced taxonomy file lives. Falls back to the
+    US path for any marketplace without a dedicated file mapping yet."""
+    return OUTPUT_FILES.get(marketplace_id, OUTPUT_FILES["EBAY_US"])
 
 
 def _headers(marketplace_id: str) -> dict:
@@ -130,11 +142,12 @@ def main(argv: list[str]) -> int:
         print(f"[taxonomy] FAILED: {exc}", file=sys.stderr)
         return 1
 
+    out_path = output_file_for(marketplace_id)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUT_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    out_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     n = len(data["categories"])
     leaves = sum(1 for c in data["categories"].values() if c["leaf"])
-    print(f"[taxonomy] Wrote {n} categories ({leaves} leaves) to {OUTPUT_FILE}")
+    print(f"[taxonomy] Wrote {n} categories ({leaves} leaves) to {out_path}")
     return 0
 
 

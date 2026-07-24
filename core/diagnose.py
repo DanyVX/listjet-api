@@ -14,7 +14,7 @@ Or import and call:
 Checks performed
 ----------------
   ✓ Header row encoding (BOM, quoted vs unquoted)
-  ✓ SiteID in ACTION column (US or eBayMotors, both valid — config-driven)
+  ✓ SiteID in ACTION column (US, eBayMotors, or UK — all valid, config-driven)
   ✓ Line endings (CRLF required by eBay)
   ✓ Category column (empty / known parent IDs → ErrorCode 107)
   ✓ ConditionID (missing for Motors cats → ErrorCode 21916884)
@@ -102,16 +102,26 @@ def diagnose_csv(path: str) -> bool:
     header = lines[0] if lines else ""
 
     # SiteID is config-driven now (store.site_id): "US" for general eBay,
-    # "eBayMotors" for auto parts. Both are valid — which one is correct
-    # depends on the seller's niche, which this checker can't know. It
-    # used to hard-FAIL SiteID=US back when the tool only produced auto
-    # parts uploads; that would wrongly reject every general-eBay CSV.
+    # "eBayMotors" for auto parts, "UK" for general eBay UK. All three are
+    # valid — which one is correct depends on the seller's store, which
+    # this checker can't know from the CSV alone. It used to hard-FAIL
+    # SiteID=US back when the tool only produced auto parts uploads; that
+    # would wrongly reject every general-eBay CSV.
+    #
+    # detected_marketplace drives the category check below — it comes from
+    # THIS file's own header, not from whatever config happens to be
+    # loaded right now, since diagnose.py is meant to inspect any CSV
+    # standalone (the file being checked may not match the live config).
+    detected_marketplace = "EBAY_US"
     if header.startswith('"'):
         issues.append("Header row is QUOTED — must be unquoted.")
         print("  [FAIL] Header row is QUOTED — must be unquoted.")
     elif "Action(SiteID=eBayMotors" in header:
         print("  [OK]   SiteID=eBayMotors (auto parts site) ✓")
         print("         If these are NOT auto parts, set store.site_id to \"US\" in config.")
+    elif "Action(SiteID=UK" in header:
+        detected_marketplace = "EBAY_GB"
+        print("  [OK]   SiteID=UK (general eBay UK) ✓")
     elif "Action(SiteID=US" in header:
         print("  [OK]   SiteID=US (general eBay) ✓")
         print("         If these are auto parts, set store.site_id to \"eBayMotors\" in config.")
@@ -145,7 +155,7 @@ def diagnose_csv(path: str) -> bool:
             if not val:
                 issues.append(f"Row {i}: Category is empty.")
                 print(f"  [FAIL] Row {i}: Category is empty")
-            elif categories.is_parent(val):
+            elif categories.is_parent(val, detected_marketplace):
                 issues.append(f"Row {i}: Category {val} is a parent/root ID.")
                 print(f"  [FAIL] Row {i}: Category {val} is parent/root → ErrorCode 107")
             else:

@@ -181,7 +181,7 @@ def run(rows: list, settings: dict | None = None) -> dict:
         cat = str(row.get("Category", "")).strip()
         if not cat:
             continue  # already flagged above
-        if categories.is_parent(cat):
+        if categories.is_parent(cat, settings.get("marketplace", "EBAY_US")):
             issues.append(_issue(
                 f"parent_category:{i}", "critical", "category",
                 "Category is a parent/root ID, not a leaf category",

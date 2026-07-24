@@ -189,11 +189,20 @@ def settings_from_args() -> dict:
     if not seller and not item_ids and not item_mode_attempted:
         errors.append("supplier missing: pass --seller or set supplier.seller_id in config.json")
     location = ARGS.location or ""
-    if not re.fullmatch(r"[^,]+,\s*[A-Za-z]{2}", location or ""):
-        errors.append('--location must be "City,ST" (e.g. "Miami,FL")')
     postal = ARGS.postal or ""
-    if not re.fullmatch(r"\d{5}", postal or ""):
-        errors.append("--postal must be a 5-digit ZIP")
+    # US ("City,ST" + 5-digit ZIP) vs. UK (free-text location + postcode) —
+    # driven by the loaded config's store.country, already resolved by the
+    # time this runs (config.reload() happens during argument parsing).
+    if getattr(config, "SELLER_COUNTRY", "US") == "US":
+        if not re.fullmatch(r"[^,]+,\s*[A-Za-z]{2}", location or ""):
+            errors.append('--location must be "City,ST" (e.g. "Miami,FL")')
+        if not re.fullmatch(r"\d{5}", postal or ""):
+            errors.append("--postal must be a 5-digit ZIP")
+    else:
+        if not location.strip():
+            errors.append("--location is required")
+        if not re.fullmatch(r"[A-Za-z]{1,2}\d[A-Za-z\d]?\s*\d[A-Za-z]{2}", postal or "", re.IGNORECASE):
+            errors.append("--postal must be a valid UK postcode (e.g. SW1A 1AA)")
 
     if errors:
         if JSON_MODE:
@@ -360,6 +369,7 @@ def settings_interactive() -> dict:
         "condition": condition, "quantity": quantity, "max_items": max_items,
         "location": location, "postal": postal, "dispatch": dispatch,
         "account_id": (ARGS.account_id or "").strip(),
+        "marketplace": getattr(config, "MARKETPLACE_ID", "EBAY_US"),
     }
 
     mn = f"${min_price:.2f}" if min_price else "Any"
@@ -619,7 +629,9 @@ def main() -> None:
                         "price_source": r.get("_price_source", "automatic"),
                         "source_price": r.get("_source_price", 0.0),
                         "category": r.get("Category", ""),
-                        "category_name": categories.category_name(r.get("Category", "")),
+                        "category_name": categories.category_name(
+                            r.get("Category", ""), getattr(config, "MARKETPLACE_ID", "EBAY_US")
+                        ),
                         "description_html": r.get("Description", ""),
                         "image": (r.get("PicURL", "").split("|") or [""])[0],
                     }

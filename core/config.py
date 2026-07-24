@@ -104,6 +104,14 @@ TAXONOMY_URL      = "https://api.ebay.com/commerce/taxonomy/v1/category_tree/100
 #  3. DYNAMIC CONSTANTS  (populated from CFG by _apply)
 # ═══════════════════════════════════════════════════════════════════
 
+# eBay File Exchange format version, keyed by marketplace. See the note
+# where this is used in _apply() below.
+_FILE_EXCHANGE_VERSION = {
+    "EBAY_US": "1193",
+    "EBAY_GB": "1193",
+}
+
+
 def _apply() -> None:
     """Populate module-level constants from CFG. Called at import and
     again by reload() when --config is passed."""
@@ -116,6 +124,7 @@ def _apply() -> None:
     _site               = get("store.site_id", "US")
     g["SITE_ID"]        = _site
     _currency           = get("store.currency", "USD")
+    g["CURRENCY"]       = _currency
     g["STORE_NAME"]     = get("store.name", "My eBay Store")
 
     # Supplier
@@ -141,10 +150,16 @@ def _apply() -> None:
     g["FIXED_RETURNS_PAID_BY"]  = get("returns.paid_by", "Seller")
     g["FIXED_REFUND_OPTION"]    = get("returns.refund_option", "MoneyBack")
 
-    # eBay File-Exchange Action column — SiteID now config-driven
+    # eBay File-Exchange Action column — SiteID now config-driven. Version
+    # is looked up per-marketplace rather than hardcoded so a future
+    # marketplace needing a different format version is a one-line fix
+    # here, not another hunt through the codebase. Current best evidence
+    # (not independently confirmed against eBay's own docs — verify
+    # before a real UK upload) is that UK uses the same version as US.
+    _version = _FILE_EXCHANGE_VERSION.get(g["MARKETPLACE_ID"], "1193")
     g["ACTION_COL"] = (
         f"Action(SiteID={_site}|Country={g['SELLER_COUNTRY']}"
-        f"|Currency={_currency}|Version=1193|CC=UTF-8)"
+        f"|Currency={_currency}|Version={_version}|CC=UTF-8)"
     )
     g["FALLBACK_CATEGORY"] = get("categories.fallback_category", "")
 

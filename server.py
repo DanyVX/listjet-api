@@ -110,8 +110,12 @@ class GenerateRequest(BaseModel):
     condition: str = Field(default="ANY", pattern="^(ANY|NEW|USED)$")
     quantity: int = Field(default=1, ge=1, le=999)
     max_items: int = Field(default=25, ge=1, le=3000)
-    location: str = Field(min_length=4, max_length=60)   # "City,ST"
-    postal: str = Field(pattern=r"^\d{5}$")
+    location: str = Field(min_length=4, max_length=60)   # "City,ST" (US) or free text (UK)
+    # US 5-digit ZIP, or a UK postcode (e.g. "SW1A 1AA") — which one is
+    # actually enforced for a given run is main.py's job (it knows the
+    # store's country from the loaded config); this pattern only rejects
+    # obviously-neither-format garbage before it reaches the subprocess.
+    postal: str = Field(pattern=r"^(\d{5}|[A-Za-z]{1,2}\d[A-Za-z\d]?\s*\d[A-Za-z]{2})$")
     dispatch: int = Field(default=3, ge=0, le=30)
     # Optional returns-policy override (else config defaults apply):
     #   { accepted: bool, within: "Days_14|Days_30|Days_60", paid_by: "Seller|Buyer" }
@@ -119,8 +123,17 @@ class GenerateRequest(BaseModel):
     returns: dict | None = None
     # Optional pricing overrides (else config defaults apply)
     pricing: dict | None = None
-    # Optional store/site override: "US" or "eBayMotors"
-    site_id: str | None = Field(default=None, pattern="^(US|eBayMotors)$")
+    # Optional store/site override: "US" (general eBay), "eBayMotors" (US
+    # auto parts), or "UK" (general eBay UK)
+    site_id: str | None = Field(default=None, pattern="^(US|UK|eBayMotors)$")
+    # Optional store-profile overrides — resolved server-side by the web
+    # app from the caller's selected store (listjet-web/stores table), not
+    # something the browser is expected to compute itself. Same
+    # optional-field style as site_id: omit to keep whatever config.json
+    # defaults to.
+    marketplace: str | None = Field(default=None, pattern="^(EBAY_US|EBAY_GB)$")
+    country: str | None = Field(default=None, max_length=2)
+    currency: str | None = Field(default=None, max_length=3)
     # Opaque per-tenant identifier. Used to scope the "seen items" dedupe
     # registry (and the one-generation-at-a-time guard below) so one
     # tenant's search doesn't silently mark items as unavailable for
@@ -187,19 +200,28 @@ def _sync_taxonomy_on_startup() -> None:
         return
 
     def _run() -> None:
+        if str(CORE) not in sys.path:
+            sys.path.insert(0, str(CORE))
         try:
-            if str(CORE) not in sys.path:
-                sys.path.insert(0, str(CORE))
             import categories as _categories  # noqa: PLC0415
-            if _categories.synced():
-                return  # full tree already bundled/synced
-            import build_taxonomy as _bt  # noqa: PLC0415
-            data = _bt.fetch_taxonomy("EBAY_US")
-            (CORE / "data").mkdir(parents=True, exist_ok=True)
-            _bt.OUTPUT_FILE.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            logger.info("taxonomy synced: %d categories", len(data.get("categories", {})))
+            import build_taxonomy as _bt      # noqa: PLC0415
         except Exception:
-            logger.exception("taxonomy startup sync failed — continuing with bootstrap categories")
+            logger.exception("taxonomy startup sync failed to import — continuing with bootstrap categories")
+            return
+
+        # Each marketplace synced independently — one failing (e.g. a
+        # marketplace eBay's Taxonomy API doesn't like yet) shouldn't stop
+        # the others from getting their full tree.
+        for marketplace in ("EBAY_US", "EBAY_GB"):
+            try:
+                if _categories.synced(marketplace):
+                    continue  # full tree already bundled/synced for this marketplace
+                data = _bt.fetch_taxonomy(marketplace)
+                (CORE / "data").mkdir(parents=True, exist_ok=True)
+                _bt.output_file_for(marketplace).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                logger.info("taxonomy synced for %s: %d categories", marketplace, len(data.get("categories", {})))
+            except Exception:
+                logger.exception("taxonomy startup sync failed for %s — continuing with bootstrap categories", marketplace)
 
     import threading
     threading.Thread(target=_run, name="taxonomy-sync", daemon=True).start()
@@ -530,8 +552,17 @@ def _write_run_config(req: GenerateRequest, workdir: Path) -> Path:
         if strategy in ("multiplier", "formula", "auto"):
             pricing_cfg["strategy"] = strategy
         cfg["pricing"] = pricing_cfg
+    store_cfg: dict = {}
     if req.site_id:
-        cfg["store"] = {"site_id": req.site_id}
+        store_cfg["site_id"] = req.site_id
+    if req.marketplace:
+        store_cfg["marketplace"] = req.marketplace
+    if req.country:
+        store_cfg["country"] = req.country
+    if req.currency:
+        store_cfg["currency"] = req.currency
+    if store_cfg:
+        cfg["store"] = store_cfg
     if req.returns:
         r = req.returns
         returns_cfg: dict = {

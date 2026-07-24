@@ -981,6 +981,7 @@ def build_row(summary: dict, detail: Optional[dict], settings: dict) -> dict:
         source_category_id=source_cat,
         keyword_map=getattr(config, "KEYWORD_CATEGORY_MAP", {}),
         fallback=getattr(config, "FALLBACK_CATEGORY", ""),
+        marketplace=getattr(config, "MARKETPLACE_ID", "EBAY_US"),
     )
 
     # ── Photos ───────────────────────────────────────────────────────
@@ -1331,7 +1332,7 @@ def _self_check_ebay(path: str, rows: list):
         cat_val = vrow.get("Category", "").strip()
         if not cat_val:
             errors.append(f"Row {i}: Category is empty → ErrorCode 107")
-        elif categories.is_parent(cat_val):
+        elif categories.is_parent(cat_val, getattr(config, "MARKETPLACE_ID", "EBAY_US")):
             errors.append(f"Row {i}: Category {cat_val} is a parent/root → ErrorCode 107")
 
         # ConditionID check
