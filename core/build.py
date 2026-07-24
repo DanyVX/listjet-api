@@ -136,10 +136,29 @@ _MODEL_STOP_WORDS = {
     "upper", "lower", "lh", "rh", "pair", "primed", "painted", "chrome",
     "black", "textured", "unpainted", "with", "w/", "side", "sedan",
     "coupe", "suv", "truck", "van", "pickup",
+    "halogen", "led", "xenon", "hid",
 }
 
 _ATTR_SPEC_KEYS = ["Surface Finish", "Finish", "Material", "Color"]
-_ATTR_WORDS = ["primed", "painted", "chrome", "black", "textured", "unpainted", "powder coated"]
+_ATTR_WORDS = [
+    # Lighting-technology words checked first — for a headlight/tail light,
+    # "Halogen"/"LED"/"Xenon" is what buyers search on, not the housing
+    # colour, and _extract_attribute() returns its first match.
+    "halogen", "led", "xenon", "hid",
+    "primed", "painted", "chrome", "black", "textured", "unpainted", "powder coated",
+]
+
+# Part types that always come in a mirror-image left/right pair — for
+# these, Position (Driver Side/Passenger Side) reads more naturally as a
+# trailing qualifier than front-loaded, since buyers typically search the
+# part itself first ("halogen headlight for my Camry") and narrow by side
+# after. Body panels (bumpers, fenders) keep Position at the front — front
+# vs. rear is a primary distinguishing trait there, not an afterthought.
+_LR_PAIR_PART_RE = re.compile(
+    r'\b(head\s*light|head\s*lamp|tail\s*light|tail\s*lamp|mirror|'
+    r'fog\s*light|turn\s*signal|marker\s*light|door\s*handle)\b',
+    re.IGNORECASE,
+)
 
 # Promo junk that hurts eBay search ranking (Cassini penalises keyword
 # spam, and buyers don't search these words) — stripped before any title
@@ -258,6 +277,9 @@ def _extract_model(source: str, brand: str) -> str:
     return " ".join(words)
 
 
+_ATTR_ACRONYMS = {"led", "hid"}  # .title() would render these "Led"/"Hid"
+
+
 def _extract_attribute(source: str, specifics: dict) -> str:
     for k in _ATTR_SPEC_KEYS:
         v = (specifics or {}).get(k, "")
@@ -266,7 +288,7 @@ def _extract_attribute(source: str, specifics: dict) -> str:
     low = source.lower()
     for w in _ATTR_WORDS:
         if w in low:
-            return w.title()
+            return w.upper() if w in _ATTR_ACRONYMS else w.title()
     return ""
 
 
@@ -417,20 +439,37 @@ def _compose_motors_title(part_type: str, position: str, year: str, make: str,
 
     e.g. "Front Bumper Cover Compatible with 2006-2008 Honda Civic, Primed, Coupe"
 
+    Exception, by explicit request: for a part that always comes in a
+    mirror-image left/right pair (see _LR_PAIR_PART_RE — headlights, tail
+    lights, mirrors, ...), Position moves to a trailing segment instead of
+    leading, and Attribute leads with Part Type:
+
+      {Attribute} {Part Type} Compatible with {Year} {Make} {Model}, {Position}, {Body Style}
+
+    e.g. "Halogen Headlight Compatible with 2018-2020 Toyota Camry, Driver Side"
+
+    Body panels (bumpers, fenders, ...) are unaffected — front vs. rear is
+    a primary distinguishing trait for those, so Position stays front-
+    loaded there.
+
     "Compatible with" is used unless it would push the title past the
     80-character limit, in which case the shorter "For" is used instead.
     Slots that don't apply (no year found, no finish specifics, no body
     style mentioned, ...) simply drop out — nothing is padded or invented.
     """
+    lr_pair = bool(_LR_PAIR_PART_RE.search(part_type))
+
     def _build(connector: str) -> str:
         # Position and part type can share a word ("Driver Side" + "Side
         # Mirror") — dedupe the head only, so "Side" isn't repeated, but
         # never touch the fitment/attribute segments below.
-        head = _dedupe_words(" ".join(p for p in (position, part_type) if p))
+        lead = attribute if lr_pair else position
+        head = _dedupe_words(" ".join(p for p in (lead, part_type) if p))
         fit  = " ".join(p for p in (year, make, model) if p)
         pieces = [p for p in (head, connector if fit else "", fit) if p]
         title = " ".join(pieces)
-        tail = ", ".join(p for p in (attribute, body_style) if p)
+        trail = (position, body_style) if lr_pair else (attribute, body_style)
+        tail = ", ".join(p for p in trail if p)
         if tail:
             title = f"{title}, {tail}" if title else tail
         return title.strip()
