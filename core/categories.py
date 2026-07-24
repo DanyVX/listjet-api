@@ -196,6 +196,30 @@ def _best_leaf_for_title(title: str, marketplace: str = "EBAY_US") -> str:
     return best_id if best_score >= 2 else ""
 
 
+def search(q: str, marketplace: str = "EBAY_US", limit: int = 20) -> list[dict]:
+    """
+    Ranked leaf-category candidates whose name contains every word in `q`
+    (case-insensitive) — powers a type-ahead category picker. Only
+    listable leaves are returned (matches is_leaf's contract: a category
+    a seller could actually map a keyword to). Empty when the full tree
+    isn't synced for this marketplace, same as _best_leaf_for_title.
+    """
+    words = [w for w in q.lower().split() if w]
+    if not words or not synced(marketplace):
+        return []
+    hits = []
+    for cid, rec in _load(marketplace).items():
+        if not rec["leaf"] or not rec["name"]:
+            continue
+        name_lower = rec["name"].lower()
+        if all(w in name_lower for w in words):
+            hits.append({"id": cid, "name": rec["name"]})
+    # Shorter names first — for a query like "phone case", "Phone Cases"
+    # is a more useful match than "Cell Phone Accessory Cases & Covers".
+    hits.sort(key=lambda h: len(h["name"]))
+    return hits[:limit]
+
+
 def resolve_category(
     *,
     keyword: str = "",
@@ -224,7 +248,11 @@ def resolve_category(
 
     kw = (keyword or "").lower()
     for fragment, cat_id in keyword_map.items():
-        if fragment and fragment in kw:
+        # fragment is lowercased too — keyword_map keys are user-typed (via
+        # listjet-web's category-mapping UI) and shouldn't need to match
+        # kw's case exactly to count as an override.
+        frag = str(fragment or "").lower()
+        if frag and frag in kw:
             return str(cat_id)
 
     src = _norm(source_category_id)

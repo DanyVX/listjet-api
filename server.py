@@ -170,6 +170,15 @@ class GenerateRequest(BaseModel):
     description_theme: str | None = Field(default=None, pattern="^(dark|light|slate)$")
     description_colors: dict | None = None
 
+    # ── Category overrides ───────────────────────────────────────────
+    # Keyword fragment -> eBay category id, resolved server-side by the web
+    # app from the store's saved rules (listjet-web's store_category_rules
+    # table). Passed straight through to categories.resolve_category()'s
+    # own keyword_map argument, which already takes priority over the
+    # source item's category and the title-match guess — see
+    # core/categories.py and core/build.py.
+    category_map: dict[str, str] | None = None
+
 
 def _has_ebay_creds() -> bool:
     if os.getenv("EBAY_APP_ID_1") and os.getenv("EBAY_CERT_ID_1"):
@@ -300,6 +309,27 @@ def item_preview(req: PreviewRequest, x_api_key: str = Header(default="")):
             "ebay_item_num": prior.get("ebay_item_num", ""),
         } if already_listed else None,
     }
+
+
+@app.get("/categories/search")
+def categories_search(q: str, marketplace: str = "EBAY_US", x_api_key: str = Header(default="")):
+    """
+    Type-ahead lookup for the category-mapping UI: ranked leaf-category
+    candidates matching `q`. Reads the same bundled/synced taxonomy
+    categories.resolve_category() itself uses — no eBay call, no cost.
+    """
+    _check_api_key(x_api_key)
+    if marketplace not in ("EBAY_US", "EBAY_GB"):
+        raise HTTPException(400, "Unknown marketplace")
+    q = (q or "").strip()
+    if not q:
+        return {"results": []}
+
+    if str(CORE) not in sys.path:
+        sys.path.insert(0, str(CORE))
+    import categories as _categories  # noqa: PLC0415
+
+    return {"results": _categories.search(q, marketplace=marketplace, limit=20)}
 
 
 # Identity/format-defining columns a revise upload must not change — see
@@ -650,6 +680,16 @@ def _write_run_config(req: GenerateRequest, workdir: Path) -> Path:
         if paid_by in ("Seller", "Buyer"):
             returns_cfg["paid_by"] = paid_by
         cfg["returns"] = returns_cfg
+    if req.category_map:
+        # Keys aren't trusted to already be clean — same defensive
+        # str()/strip() treatment as the rest of this function's overrides.
+        keyword_map = {
+            str(k).strip(): str(v).strip()
+            for k, v in req.category_map.items()
+            if str(k).strip() and str(v).strip()
+        }
+        if keyword_map:
+            cfg["categories"] = {"keyword_map": keyword_map}
     cfg_path = workdir / "config.json"
     cfg_path.write_text(json.dumps(cfg))
     return cfg_path
