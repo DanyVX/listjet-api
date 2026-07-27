@@ -559,9 +559,21 @@ def _expand_keywords(keyword: str) -> list:
 # ── Retry-enabled session (shared across this module) ────────────────────────
 def _make_session() -> requests.Session:
     session = requests.Session()
+    # fetch_detail() calls this once per item in a plain sequential loop
+    # (core/main.py's fetch_and_build), so whatever this session's worst
+    # case is, it's paid by whichever single item happens to hit it — not
+    # amortized across the batch. The previous total=6/backoff_factor=2.0
+    # backs off 2, 4, 8, 16, 32, 64s between attempts (~126s cumulative
+    # worst case) for ONE item that hits a transient 429/503 from eBay.
+    # A larger batch has a higher chance of containing at least one such
+    # item, so run time didn't scale smoothly with item count — it had a
+    # cliff, where one flaky item could single-handedly consume most of
+    # the run's entire time budget while every other item finished in
+    # under a second. Trimmed so a flaky item still gets retried, but
+    # can't blow past a few seconds doing it.
     retry = Retry(
-        total=6,
-        backoff_factor=2.0,
+        total=3,
+        backoff_factor=0.5,
         status_forcelist=[408, 429, 500, 502, 503, 504],
         allowed_methods=["GET"],
     )

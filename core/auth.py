@@ -101,9 +101,15 @@ def _today() -> str:
 def _make_session() -> requests.Session:
     """Create a requests.Session with automatic retry on transient errors."""
     session = requests.Session()
+    # Same reasoning as core/search.py's session: total=5/backoff_factor=1.5
+    # backs off up to ~46.5s cumulative on a single OAuth token fetch. Only
+    # paid once per keyset per process (not once per item), so lower blast
+    # radius than search.py's — trimmed anyway for the same reason: a
+    # transient eBay hiccup shouldn't be able to eat a meaningful slice of
+    # the run's total time budget on its own.
     retry = Retry(
-        total=5,
-        backoff_factor=1.5,
+        total=3,
+        backoff_factor=0.5,
         status_forcelist=[408, 429, 500, 502, 503, 504],
         allowed_methods=["POST"],
     )
