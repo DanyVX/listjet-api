@@ -67,7 +67,30 @@ if not API_KEY and not ALLOW_NO_AUTH:
 # amount any plan should ever need in one run (Business: 3000/mo) rather
 # than an arbitrary small number.
 MAX_ITEMS_CAP = int(os.getenv("LISTJET_MAX_ITEMS", "3000"))
+# Used as-is by the blocking /generate endpoint, where subprocess.run(...,
+# timeout=TIMEOUT_S) bounds the whole process end-to-end in one call — no
+# separate finalize phase there, so this maps 1:1 onto that route's own
+# 300s Vercel ceiling (listjet-web/app/api/process-listings/route.ts).
 TIMEOUT_S = int(os.getenv("LISTJET_TIMEOUT", "300"))
+
+# The streaming endpoint (/generate/stream) is different: it reads
+# progress events off the subprocess as they happen, THEN does a second,
+# separate read to collect the final JSON payload (CSV content + every
+# listing's full HTML description) once the subprocess exits. Both phases
+# used to share one 300s deadline, with the finalize read getting whatever
+# time was left over from the streaming phase — a run whose streaming
+# phase (bounded by real eBay API latency, not item count) ran long left
+# almost nothing for the finalize read, killing the process right after
+# every stage had already shown "done" in the UI.
+#
+# The listjet-web stream route also has its own hard maxDuration=300
+# ceiling that Vercel enforces regardless of what this process does, so
+# these two budgets are sized to sum to comfortably less than 300s rather
+# than adding on top of it — otherwise a slow streaming phase would just
+# get killed by Vercel's proxy instead of by this timeout, at the same
+# wall-clock moment, with a worse error message and no real fix.
+STREAM_DEADLINE_S = int(os.getenv("LISTJET_STREAM_TIMEOUT", "220"))
+FINALIZE_TIMEOUT_S = int(os.getenv("LISTJET_FINALIZE_TIMEOUT", "60"))
 
 # Cap how many pipeline subprocesses run at once. Each one is a real Python
 # process doing network I/O + CSV building — unbounded concurrency on a
@@ -554,9 +577,11 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
             return
 
         # asyncio.wait_for (not asyncio.timeout — needs to run on 3.10+ too)
-        # around each read, tracked against a shared deadline.
+        # around each read, tracked against a deadline scoped to the
+        # streaming phase only — see STREAM_DEADLINE_S/FINALIZE_TIMEOUT_S
+        # above for why this isn't the full TIMEOUT_S.
         loop = asyncio.get_event_loop()
-        deadline = loop.time() + TIMEOUT_S
+        deadline = loop.time() + STREAM_DEADLINE_S
         stderr_tail: list[str] = []
         timed_out = False
         while True:
@@ -591,7 +616,7 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
             return
 
         try:
-            stdout_bytes = await asyncio.wait_for(proc.stdout.read(), timeout=max(1.0, deadline - loop.time()))
+            stdout_bytes = await asyncio.wait_for(proc.stdout.read(), timeout=FINALIZE_TIMEOUT_S)
         except asyncio.TimeoutError:
             proc.kill()
             stdout_bytes = b""
