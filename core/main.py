@@ -30,6 +30,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -478,17 +479,42 @@ def items_from_ids(settings: dict) -> list:
     return fresh
 
 
+FETCH_CONCURRENCY = int(os.environ.get("LISTJET_FETCH_CONCURRENCY", "8"))
+
+
 def fetch_and_build(summaries: list, settings: dict) -> tuple[list, dict]:
     log(f"[main] Fetching details for {len(summaries)} item(s)...")
     emit("stage", stage="generating", status="start", total=len(summaries))
     account_id = settings.get("account_id") or ""
     rows, skipped, low_confidence = [], 0, 0
-    for idx, summary in enumerate(summaries, 1):
-        seller_id = str(summary.get("legacyItemId") or summary.get("itemId") or "").strip()
+
+    seller_ids = [
+        str(s.get("legacyItemId") or s.get("itemId") or "").strip() for s in summaries
+    ]
+    # This used to fetch one item from eBay at a time in this loop — each a
+    # real network round trip — with a fixed 0.3s sleep after every item on
+    # top of that. Fine for a handful of items, but it makes total run time
+    # scale directly with item count: N sequential network calls always
+    # take O(N) wall-clock time, and a batch of hundreds could never fit
+    # inside the ~3-minute budget any single web request has (this
+    # service's own timeout, and Vercel's maxDuration on top of it) no
+    # matter how those timeout numbers get tuned.
+    #
+    # Fetching concurrently is the actual fix for that ceiling, not another
+    # timeout adjustment. Bounded (not unbounded) so a large batch doesn't
+    # hammer eBay's API or this instance's own connection pool — and
+    # executor.map() returns results in submission order, so everything
+    # downstream (dedupe marking, row building, progress events) stays
+    # exactly as sequential/single-threaded as it was before; only the
+    # actual time spent waiting on eBay happens in parallel now.
+    workers = min(FETCH_CONCURRENCY, max(1, len(seller_ids)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        details = list(pool.map(search.fetch_detail, seller_ids))
+
+    for idx, (summary, seller_id, detail) in enumerate(zip(summaries, seller_ids, details), 1):
         title_preview = (summary.get("title") or "")[:42]
         emit("item", index=idx, total=len(summaries), item_id=seller_id,
              title=title_preview, status="fetching")
-        detail = search.fetch_detail(seller_id)
         if not detail or not detail.get("categoryId"):
             log(f"  {idx:<4} {title_preview:<44} [SKIP] no detail/categoryId")
             skipped += 1
@@ -519,7 +545,6 @@ def fetch_and_build(summaries: list, settings: dict) -> tuple[list, dict]:
         emit("item", index=idx, total=len(summaries), item_id=seller_id,
              title=row.get("_title", title_preview), status="built",
              price=row.get("_listing_price", 0.0), sku=row.get("CustomLabel", ""))
-        time.sleep(0.3)
     if skipped:
         log(f"  [INFO] {skipped} item(s) skipped (no detail).")
     if low_confidence:
