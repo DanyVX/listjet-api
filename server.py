@@ -84,13 +84,19 @@ TIMEOUT_S = int(os.getenv("LISTJET_TIMEOUT", "300"))
 # every stage had already shown "done" in the UI.
 #
 # The listjet-web stream route also has its own hard maxDuration=300
-# ceiling that Vercel enforces regardless of what this process does, so
-# these two budgets are sized to sum to comfortably less than 300s rather
-# than adding on top of it — otherwise a slow streaming phase would just
-# get killed by Vercel's proxy instead of by this timeout, at the same
-# wall-clock moment, with a worse error message and no real fix.
-STREAM_DEADLINE_S = int(os.getenv("LISTJET_STREAM_TIMEOUT", "220"))
-FINALIZE_TIMEOUT_S = int(os.getenv("LISTJET_FINALIZE_TIMEOUT", "60"))
+# ceiling that Vercel enforces — and critically, Vercel's clock starts
+# when the request reaches VERCEL, not when this process starts. Auth
+# verification, the Supabase quota-reservation RPC, and the category-
+# rules fetch all happen on the Vercel side BEFORE it ever calls this
+# service, so Vercel's 300s budget is already partially spent by the time
+# this code's own clock starts. A first attempt at this fix used a 20s
+# margin (220 + 60 = 280) and that wasn't enough — Vercel's proxy killed
+# the connection outright before this timeout could fire, which produces
+# a raw "connection lost" error instead of this code's own clean timeout
+# message. Widened to an 80s margin so Vercel-side overhead has room to
+# vary without eating into it.
+STREAM_DEADLINE_S = int(os.getenv("LISTJET_STREAM_TIMEOUT", "170"))
+FINALIZE_TIMEOUT_S = int(os.getenv("LISTJET_FINALIZE_TIMEOUT", "50"))
 
 # Cap how many pipeline subprocesses run at once. Each one is a real Python
 # process doing network I/O + CSV building — unbounded concurrency on a
