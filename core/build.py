@@ -425,6 +425,13 @@ def _motors_part_type_fallback(source: str, make: str, model: str, year: str,
     # Collapse punctuation a removed word leaves stranded between spaces
     # (e.g. the "-" from a torn-apart year range).
     text = re.sub(r'(?<!\w)[-/](?!\w)', " ", text)
+    # Second-layer guard, not just belt-and-suspenders: a compound make is
+    # matched and stripped as one atomic string above, so this shouldn't
+    # fire in the normal case — but if a make ever gets added to
+    # _VEHICLE_MAKES without its hyphenated form (the exact gap that let
+    # "Mercedes-Benz" strip down to a stray "-Benz" before this file added
+    # it), this still catches the dangling "-Word" it would otherwise leave.
+    text = re.sub(r'(^|\s)-(?=\w)', r'\1', text)
     return re.sub(r"\s{2,}", " ", text).strip()
 
 
@@ -678,12 +685,28 @@ def _extract_specifics(detail: Optional[dict]) -> dict:
 
 _VEHICLE_MAKES = [
     "Honda", "Toyota", "Ford", "Chevrolet", "Chevy", "Dodge", "Nissan",
-    "Hyundai", "Kia", "Subaru", "Mazda", "BMW", "Mercedes", "Audi",
-    "Volkswagen", "VW", "Jeep", "Ram", "GMC", "Buick", "Cadillac",
-    "Lincoln", "Lexus", "Acura", "Infiniti", "Mitsubishi", "Volvo",
-    "Jaguar", "Land Rover", "Porsche", "Tesla", "Chrysler", "Pontiac",
-    "Saturn", "Oldsmobile", "Isuzu", "Scion", "Suzuki",
+    "Hyundai", "Kia", "Subaru", "Mazda", "BMW", "Mercedes-Benz", "Mercedes",
+    "MB", "Audi", "Volkswagen", "VW", "Jeep", "Ram", "GMC", "Buick",
+    "Cadillac", "Lincoln", "Lexus", "Acura", "Infiniti", "Mitsubishi",
+    "Volvo", "Jaguar", "Land Rover", "Porsche", "Tesla", "Chrysler",
+    "Plymouth", "Pontiac", "Saturn", "Oldsmobile", "Mercury", "Hummer",
+    "Isuzu", "Scion", "Suzuki", "Daewoo", "Geo",
+    # Commercial / heavy-truck makes — a smaller slice of listings than
+    # passenger vehicles, but a miss here isn't a cosmetic gap the way it
+    # is for a passenger make: with no match, _extract_vehicle_make()
+    # returns "", the Motors title template drops the whole Year/Make/
+    # Model fitment segment, and the listing goes out looking like a
+    # generic part with no vehicle fitment named at all.
+    "Kenworth", "Freightliner", "Peterbilt", "International", "Hino",
 ]
+
+# Longest-first match order so a compound name is preferred over a shorter
+# one it contains — "Mercedes-Benz" must be tried before "Mercedes", or the
+# scan below matches "Mercedes" first (it's a substring of the compound)
+# and the caller strips only that fragment later, leaving a dangling
+# "-Benz" behind. Same reasoning applies to "Land Rover" vs any future
+# shorter alias.
+_VEHICLE_MAKES_MATCH_ORDER = sorted(_VEHICLE_MAKES, key=len, reverse=True)
 
 
 def _extract_brand(detail: Optional[dict], title: str) -> str:
@@ -692,9 +715,13 @@ def _extract_brand(detail: Optional[dict], title: str) -> str:
         for spec in detail.get("localizedAspects", []):
             if spec.get("name", "").lower() in ("brand", "make", "manufacturer"):
                 return _clean(spec.get("value", ""))
-    # Fallback: first capitalised word in title that looks like a make
-    for make in _VEHICLE_MAKES:
-        if make.lower() in title.lower():
+    # Fallback: first known make that appears in the title as a whole word.
+    # Word-boundary match, not substring containment — a naive `in` check
+    # here would let a short alias like "MB" false-positive inside an
+    # unrelated word ("Number", "Chamber") the same way a bare Mazda model
+    # "2" once matched "Set of 2" and mislabeled the part as a Mazda.
+    for make in _VEHICLE_MAKES_MATCH_ORDER:
+        if re.search(rf'\b{re.escape(make)}\b', title, re.IGNORECASE):
             return make
     return ""
 
@@ -714,7 +741,7 @@ def _extract_vehicle_make(source: str, specifics: dict) -> str:
         v = str(specifics.get(key, "")).strip()
         if v and v.lower() not in ("does not apply", "n/a", "unknown", ""):
             return v
-    for make in _VEHICLE_MAKES:
+    for make in _VEHICLE_MAKES_MATCH_ORDER:
         if re.search(rf'\b{re.escape(make)}\b', source, re.IGNORECASE):
             return make
     return ""
