@@ -586,6 +586,32 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
         # around each read, tracked against a deadline scoped to the
         # streaming phase only — see STREAM_DEADLINE_S/FINALIZE_TIMEOUT_S
         # above for why this isn't the full TIMEOUT_S.
+        #
+        # CRITICAL: stdout must be drained concurrently with stderr, not
+        # after it. main.py writes its final result (the full CSV + every
+        # listing's complete HTML description — easily hundreds of KB for
+        # a real batch) to stdout in one shot at the very end. The OS pipe
+        # buffer backing stdout is small (~64KB on Linux). If nothing is
+        # reading stdout while the child tries to write more than that, the
+        # write blocks — the child can't finish, so it never closes stderr
+        # either, so a "read stderr to EOF, then read stdout" sequence
+        # deadlocks: both sides wait on each other forever. This is why a
+        # 10-item run (small output, fits the buffer) always worked while
+        # a 25-item run (bigger output) hung indefinitely regardless of any
+        # timeout value — the process wasn't slow, it was stuck, and no
+        # timeout on its own makes a deadlocked read succeed; it only
+        # decides how long to wait before giving up and killing it.
+        stdout_chunks: list[bytes] = []
+
+        async def _drain_stdout() -> None:
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    return
+                stdout_chunks.append(chunk)
+
+        stdout_task = asyncio.ensure_future(_drain_stdout())
+
         loop = asyncio.get_event_loop()
         deadline = loop.time() + STREAM_DEADLINE_S
         stderr_tail: list[str] = []
@@ -614,18 +640,34 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
                 if len(stderr_tail) > 200:
                     stderr_tail.pop(0)
 
+        async def _cancel_stdout_task() -> None:
+            # Await the cancellation rather than firing it and moving on —
+            # an abandoned cancelled task logs a noisy (if harmless) "Task
+            # was destroyed but it is pending" warning, which would only
+            # muddy the exact logs this fix depends on being trustworthy.
+            stdout_task.cancel()
+            try:
+                await stdout_task
+            except (asyncio.CancelledError, Exception):
+                pass
+
         if timed_out:
+            await _cancel_stdout_task()
             proc.kill()
             await proc.wait()
             yield sse({"type": "error", "status_code": 504,
                        "message": "Generation timed out — try fewer items."})
             return
 
+        # stderr hit EOF, which only happens once the process has actually
+        # exited — stdout_task has been draining the whole time, so this
+        # should resolve almost immediately, not need the full budget.
         try:
-            stdout_bytes = await asyncio.wait_for(proc.stdout.read(), timeout=FINALIZE_TIMEOUT_S)
+            await asyncio.wait_for(stdout_task, timeout=FINALIZE_TIMEOUT_S)
         except asyncio.TimeoutError:
+            await _cancel_stdout_task()
             proc.kill()
-            stdout_bytes = b""
+        stdout_bytes = b"".join(stdout_chunks)
         await proc.wait()
 
         stdout_text = stdout_bytes.decode("utf-8", errors="replace")
