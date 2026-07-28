@@ -142,20 +142,35 @@ def _apply() -> None:
 
     # Shipping / returns (names preserved)
     g["FIXED_SHIPPING_TYPE"]    = get("shipping.type", "Flat")
-    g["FIXED_SHIPPING_SERVICE"] = get("shipping.service", "USPSPriority")
+    # Default was hardcoded to a US-only carrier (USPSPriority) regardless
+    # of marketplace — meaningless for a UK listing, since the seller isn't
+    # shipping via USPS. Falls back per-marketplace only when the seller
+    # hasn't set shipping.service explicitly, so an explicit override (US
+    # or UK) always wins. The UK default (RoyalMail2ndClassStandard) is a
+    # real eBay File Exchange enum value, but — same discipline as every
+    # other UK assumption tonight — treat it as a starting point to verify
+    # against one real UK upload, not a guarantee.
+    _shipping_defaults = {"EBAY_GB": "RoyalMail2ndClassStandard"}
+    g["FIXED_SHIPPING_SERVICE"] = get(
+        "shipping.service", _shipping_defaults.get(get("store.marketplace", "EBAY_US"), "USPSPriority")
+    )
     g["FIXED_SHIPPING_COST"]    = str(get("shipping.cost", "0.00"))
     g["FIXED_DISPATCH_DAYS"]    = str(get("shipping.dispatch_days", "3"))
     g["FIXED_RETURNS"]          = get("returns.accepted", "ReturnsAccepted")
     g["FIXED_RETURNS_WITHIN"]   = get("returns.within", "Days_30")
     g["FIXED_RETURNS_PAID_BY"]  = get("returns.paid_by", "Seller")
     g["FIXED_REFUND_OPTION"]    = get("returns.refund_option", "MoneyBack")
+    # VAT% — optional column (not required for a listing to be accepted),
+    # only relevant to VAT-registered sellers. Confirmed as the correct
+    # column name ("VAT%", not "VATPercent") directly from eBay's own
+    # fx_category_template_EBAY_GB blank template. Left unset by default —
+    # written to the CSV only when the seller has actually configured it,
+    # see build.py.
+    g["VAT_PERCENT"] = get("pricing.vat_percent", "")
 
     # eBay File-Exchange Action column — SiteID now config-driven. Version
-    # is looked up per-marketplace rather than hardcoded so a future
-    # marketplace needing a different format version is a one-line fix
-    # here, not another hunt through the codebase. Current best evidence
-    # (not independently confirmed against eBay's own docs — verify
-    # before a real UK upload) is that UK uses the same version as US.
+    # confirmed directly from eBay's own official fx_category_template_EBAY_GB
+    # blank template: Version=1193 for EBAY_GB, matching EBAY_US exactly.
     _version = _FILE_EXCHANGE_VERSION.get(g["MARKETPLACE_ID"], "1193")
     g["ACTION_COL"] = (
         f"Action(SiteID={_site}|Country={g['SELLER_COUNTRY']}"

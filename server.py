@@ -150,6 +150,13 @@ class GenerateRequest(BaseModel):
     #   { accepted: bool, within: "Days_14|Days_30|Days_60", paid_by: "Seller|Buyer" }
     # When accepted is false the follow-on return fields are dropped.
     returns: dict | None = None
+    # Optional shipping override (else config's per-marketplace default
+    # applies — see core/config.py's _shipping_defaults): { service: str }.
+    # service must be a real eBay File Exchange ShippingService enum value
+    # (e.g. "RoyalMail2ndClassStandard", "USPSPriority"), not a plain
+    # carrier name — the seller is expected to supply the exact value from
+    # their own eBay account.
+    shipping: dict | None = None
     # Optional pricing overrides (else config defaults apply)
     pricing: dict | None = None
     # Optional store/site override: "US" (general eBay), "eBayMotors" (US
@@ -741,6 +748,10 @@ def _write_run_config(req: GenerateRequest, workdir: Path) -> Path:
         store_cfg["currency"] = req.currency
     if store_cfg:
         cfg["store"] = store_cfg
+    if req.shipping:
+        service = str(req.shipping.get("service", "")).strip()
+        if service:
+            cfg["shipping"] = {"service": service}
     if req.returns:
         r = req.returns
         returns_cfg: dict = {
