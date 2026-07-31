@@ -118,12 +118,22 @@ _HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 app = FastAPI(title="ListJet API", version="1.0")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=os.getenv("LISTJET_CORS", "*").split(","),
-    allow_methods=["POST", "GET"],
-    allow_headers=["*"],
-)
+# CORS defaults to NO browser origins, not "*". Nothing in the product needs
+# it: listjet-web calls this API server-to-server from its own route handlers
+# (which carry the X-API-Key), and a server-to-server call isn't subject to
+# CORS at all. A "*" default meant any website could put a logged-out visitor's
+# browser onto these endpoints — harmless without the API key, but it also
+# advertised the surface and would have quietly enabled key leakage if a key
+# ever reached client code. Set LISTJET_CORS only if a browser genuinely needs
+# to call this API directly.
+_cors_origins = [o.strip() for o in os.getenv("LISTJET_CORS", "").split(",") if o.strip()]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["POST", "GET"],
+        allow_headers=["*"],
+    )
 
 
 class GenerateRequest(BaseModel):
@@ -573,6 +583,14 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
     def sse(payload: dict) -> str:
         return f"data: {json.dumps(payload)}\n\n"
 
+    # Hoisted so the outer finally can always reach them. Starlette stops
+    # iterating this generator the instant the client disconnects, which
+    # throws GeneratorExit in here — if the subprocess isn't reachable from
+    # the cleanup path at that point it just keeps running, burning eBay API
+    # quota for a run nobody is waiting for any more. See the finally below.
+    proc: asyncio.subprocess.Process | None = None
+    stdout_task: asyncio.Task | None = None
+
     try:
         cfg_path = _write_run_config(req, workdir)
         cmd, _max_items = _build_cmd(req, account_id, item_ids, workdir, cfg_path, events=True)
@@ -715,7 +733,33 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
             return
 
         yield sse({"type": "result", "data": _finalize_success(result)})
+    except (GeneratorExit, asyncio.CancelledError):
+        # The client went away (closed the tab, navigated off, lost network).
+        # Starlette stops consuming the generator, which lands here. Log it
+        # and re-raise — the finally below does the actual killing, and
+        # re-raising is required: swallowing GeneratorExit corrupts the
+        # generator protocol and asyncio will complain loudly.
+        logger.info("streamed pipeline run %s abandoned by client — killing subprocess", run_id)
+        raise
     finally:
+        # Runs on EVERY exit path: normal completion, error return, timeout,
+        # and client disconnect. Killing an already-exited process is a
+        # no-op, so this is safe to do unconditionally rather than trying to
+        # work out whether we got far enough to need it.
+        if stdout_task is not None and not stdout_task.done():
+            stdout_task.cancel()
+            try:
+                await stdout_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass  # already reaped between the check and the kill
+            except Exception:
+                logger.exception("failed to kill pipeline subprocess (run %s)", run_id)
         try:
             import shutil
             shutil.rmtree(workdir, ignore_errors=True)

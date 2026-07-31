@@ -72,7 +72,7 @@ DEFAULTS: dict = {
         "source_buffer": 1.00,       # multiply supplier price (tax cushion etc.)
         "price_offset": 0.30,        # flat $ added to cost basis
         "ad_rate": 0.00,             # promoted-listing % you plan to spend
-        "marketplace_fee": 0.1325,   # eBay FVF (13.25% typical general category)
+        "marketplace_fee": 0.136,    # eBay FVF (13.6% most categories, US rate as of 2026-07)
         "other_deduction": 0.00,     # e.g. cash-advance %, extra overhead
         "target_profit": 0.15,       # desired margin on list price
         "round_to": 0.01,

@@ -20,7 +20,7 @@ Rearranged:
       ─────────────────────────────────────────────────────────────
       1 - ebay_fee - ad_rate - liberis_rate - target_margin_rate
 
-All rates are expressed as decimals (e.g. 13.25% → 0.1325).
+All rates are expressed as decimals (e.g. 13.6% → 0.136).
 
 Public API
 ----------
@@ -54,7 +54,7 @@ DEFAULT_CONFIG = {
     # eBay Final Value Fee for Motors parts (most parts categories)
     # eBay charges 13.25% on sale price up to $7,500, then 2.35% above.
     # We conservatively use 13.25% for all items under $500.
-    "ebay_fee_rate":     0.1325,
+    "ebay_fee_rate":     0.136,   # eBay FVF, most categories, US rate as of 2026-07
 
     # Promoted Listings Standard ad rate (you set this in eBay Seller Hub).
     # Default 0 — pass your real rate via the config dict if you run ads.

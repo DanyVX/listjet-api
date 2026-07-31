@@ -16,8 +16,12 @@ services:
       # — numbered keysets aren't fixed-count, so they aren't listed here.
       - key: LISTJET_API_KEY
         generateValue: true
+      # OPTIONAL — leave unset. listjet-web calls this API server-to-server,
+      # which isn't subject to CORS, so no browser origin needs allowing.
+      # Only set this (to a comma-separated origin list) if a browser ever
+      # calls the API directly. Unset = no cross-origin browser access.
       - key: LISTJET_CORS
-        sync: false   # set to your Vercel domain, e.g. https://listjet.vercel.app
+        sync: false
       # REQUIRED — without these, duplicate detection and eBay keyset
       # rotation both fail open/reset on every deploy (see core/dedupe.py
       # and .env.example). Same Supabase project listjet-web already uses.
