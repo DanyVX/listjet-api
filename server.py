@@ -44,6 +44,49 @@ load_dotenv()
 logger = logging.getLogger("listjet.server")
 logging.basicConfig(level=logging.INFO)
 
+# --- Error reporting -------------------------------------------------------
+# Sentry is the alerting channel; the logger stays the debugging channel. Both
+# run, always. Without SENTRY_DSN (local dev, CI) the whole thing is inert —
+# no init, and report_error degrades to a plain logger.exception call — so a
+# missing env var can never be the reason a request fails.
+try:
+    import sentry_sdk
+    from sentry_sdk.integrations.fastapi import FastApiIntegration
+except ImportError:  # dependency not installed (older deploy, minimal env)
+    sentry_sdk = None
+
+_SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()
+if sentry_sdk and _SENTRY_DSN:
+    sentry_sdk.init(
+        dsn=_SENTRY_DSN,
+        integrations=[FastApiIntegration()],
+        traces_sample_rate=0.1,
+        # Customer emails / item data must not leave this box.
+        send_default_pii=False,
+        environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
+    )
+    logger.info("sentry initialised")
+
+
+def report_error(message: str, **context) -> None:
+    """Log a failure and, when Sentry is configured, alert on it.
+
+    Used for the failures that are silent by nature — a subprocess that
+    produced nothing parseable, a worker tick that crashed — where nobody is
+    watching the log stream at the moment it happens.
+    """
+    logger.error("%s | %s", message, context or "")
+    if not (sentry_sdk and _SENTRY_DSN):
+        return
+    with sentry_sdk.push_scope() as scope:
+        for key, value in context.items():
+            scope.set_extra(key, value)
+        exc = sys.exc_info()[1]
+        if exc is not None:
+            sentry_sdk.capture_exception(exc)
+        else:
+            sentry_sdk.capture_message(message, level="error")
+
 HERE = Path(__file__).parent
 CORE = HERE / "core"
 
@@ -460,8 +503,12 @@ async def _run_job(job: dict) -> None:
         try:
             result = json.loads(stdout_bytes.decode("utf-8", errors="replace").strip().splitlines()[-1])
         except Exception:
-            logger.error("job %s produced no parseable JSON (exit=%s)", job_id, proc.returncode)
-            logger.error("job %s stderr tail: %s", job_id, " | ".join(stderr_tail[-40:]) or "(empty)")
+            report_error(
+                "job produced no parseable JSON",
+                job_id=job_id,
+                exit_code=proc.returncode,
+                stderr_tail=" | ".join(stderr_tail[-40:]) or "(empty)",
+            )
             await asyncio.to_thread(
                 jobs.finish, job_id, "failed",
                 error="Something went wrong while generating your listings. Please try again.",
@@ -494,7 +541,7 @@ async def _run_job(job: dict) -> None:
         await asyncio.to_thread(jobs.release_quota, user_id, max(0, granted - rows_produced))
 
     except Exception as exc:
-        logger.exception("job %s crashed", job_id)
+        report_error("job crashed", job_id=job_id, user_id=user_id)
         await asyncio.to_thread(
             jobs.finish, job_id, "failed",
             error="Something went wrong while generating your listings. Please try again.",
@@ -576,7 +623,7 @@ async def _job_worker_loop() -> None:
             logger.info("generation worker stopping")
             raise
         except Exception:
-            logger.exception("generation worker tick failed — continuing")
+            report_error("generation worker tick failed — continuing")
 
         # Sleep until the next tick, or wake early when a job is enqueued.
         try:
@@ -1057,9 +1104,15 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
             # Logged as separate lines (not one multi-line message) so it's
             # actually visible in log viewers that truncate or collapse
             # multi-line entries.
-            logger.error("streamed pipeline run %s produced no parseable JSON (exit=%s)", run_id, proc.returncode)
-            logger.error("run %s stdout was %d byte(s): %r", run_id, len(stdout_bytes), stdout_text[-2000:])
-            logger.error("run %s stderr tail (%d line(s)): %s", run_id, len(stderr_tail), " | ".join(stderr_tail[-40:]) or "(empty)")
+            report_error(
+                "streamed pipeline run produced no parseable JSON",
+                run_id=run_id,
+                exit_code=proc.returncode,
+                stdout_bytes=len(stdout_bytes),
+                stdout_tail=stdout_text[-2000:],
+                stderr_lines=len(stderr_tail),
+                stderr_tail=" | ".join(stderr_tail[-40:]) or "(empty)",
+            )
             yield sse({"type": "error", "status_code": 500,
                        "message": "Something went wrong while generating your listings. "
                                   "Please try again — if this keeps happening, contact support."})
@@ -1299,9 +1352,14 @@ def _run_generation(req: GenerateRequest, account_id: str, item_ids: list[str]) 
         try:
             result = json.loads(proc.stdout.strip().splitlines()[-1])
         except Exception:
-            logger.error("pipeline run %s produced no parseable JSON (exit=%s)", run_id, proc.returncode)
-            logger.error("run %s stdout was %d byte(s): %r", run_id, len(proc.stdout), proc.stdout[-2000:])
-            logger.error("run %s stderr was %d byte(s): %r", run_id, len(proc.stderr), proc.stderr[-2000:])
+            report_error(
+                "pipeline run produced no parseable JSON",
+                run_id=run_id,
+                exit_code=proc.returncode,
+                stdout_bytes=len(proc.stdout),
+                stdout_tail=proc.stdout[-2000:],
+                stderr_tail=proc.stderr[-2000:],
+            )
             raise HTTPException(
                 500, "Something went wrong while generating your listings. "
                 "Please try again — if this keeps happening, contact support."
