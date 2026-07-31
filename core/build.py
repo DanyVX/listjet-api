@@ -799,7 +799,7 @@ def _pricing_config() -> dict:
     return {
         "strategy":      str(getattr(config, "PRICING_STRATEGY", "multiplier")),
         "multiplier":    float(getattr(config, "PRICE_MULTIPLIER", 2.0)),
-        "ebay_fee_rate": float(getattr(config, "EBAY_FEE", 0.1325)),
+        "ebay_fee_rate": float(getattr(config, "EBAY_FEE", 0.136)),
         "ad_rate":       float(getattr(config, "AD_RATE", 0.0)),
         "liberis_rate":  float(getattr(config, "LIBERIS", 0.0)),
         "target_margin": float(getattr(config, "TARGET_PROFIT", 0.15)),

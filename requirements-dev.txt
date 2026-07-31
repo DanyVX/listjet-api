@@ -1,0 +1,4 @@
+# Dev/test only — not installed on Render (see requirements-server.txt for
+# the runtime deps). Install with: pip install -r requirements-dev.txt
+-r requirements-server.txt
+pytest>=8.0

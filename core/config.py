@@ -136,7 +136,7 @@ def _apply() -> None:
     g["SALES_TAX_BUFFER"] = float(get("pricing.source_buffer", 1.00))
     g["PRICE_OFFSET"]     = float(get("pricing.price_offset", 0.30))
     g["AD_RATE"]          = float(get("pricing.ad_rate", 0.00))
-    g["EBAY_FEE"]         = float(get("pricing.marketplace_fee", 0.1325))
+    g["EBAY_FEE"]         = float(get("pricing.marketplace_fee", 0.136))
     g["LIBERIS"]          = float(get("pricing.other_deduction", 0.00))
     g["TARGET_PROFIT"]    = float(get("pricing.target_profit", 0.15))
 
