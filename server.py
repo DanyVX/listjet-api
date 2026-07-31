@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -43,8 +44,62 @@ load_dotenv()
 logger = logging.getLogger("listjet.server")
 logging.basicConfig(level=logging.INFO)
 
+# --- Error reporting -------------------------------------------------------
+# Sentry is the alerting channel; the logger stays the debugging channel. Both
+# run, always. Without SENTRY_DSN (local dev, CI) the whole thing is inert —
+# no init, and report_error degrades to a plain logger.exception call — so a
+# missing env var can never be the reason a request fails.
+try:
+    import sentry_sdk
+    from sentry_sdk.integrations.fastapi import FastApiIntegration
+except ImportError:  # dependency not installed (older deploy, minimal env)
+    sentry_sdk = None
+
+_SENTRY_DSN = os.getenv("SENTRY_DSN", "").strip()
+if sentry_sdk and _SENTRY_DSN:
+    sentry_sdk.init(
+        dsn=_SENTRY_DSN,
+        integrations=[FastApiIntegration()],
+        traces_sample_rate=0.1,
+        # Customer emails / item data must not leave this box.
+        send_default_pii=False,
+        environment=os.getenv("SENTRY_ENVIRONMENT", "production"),
+    )
+    logger.info("sentry initialised")
+
+
+def report_error(message: str, **context) -> None:
+    """Log a failure and, when Sentry is configured, alert on it.
+
+    Used for the failures that are silent by nature — a subprocess that
+    produced nothing parseable, a worker tick that crashed — where nobody is
+    watching the log stream at the moment it happens.
+    """
+    logger.error("%s | %s", message, context or "")
+    if not (sentry_sdk and _SENTRY_DSN):
+        return
+    with sentry_sdk.push_scope() as scope:
+        for key, value in context.items():
+            scope.set_extra(key, value)
+        exc = sys.exc_info()[1]
+        if exc is not None:
+            sentry_sdk.capture_exception(exc)
+        else:
+            sentry_sdk.capture_message(message, level="error")
+
 HERE = Path(__file__).parent
 CORE = HERE / "core"
+
+# core/ modules import each other by bare name (import config, import pricing),
+# so core/ must be on the path before any of them can be imported here. The
+# per-function sys.path.insert calls further down predate this and are now
+# redundant, but harmless — left alone rather than touched in the same change
+# as the worker.
+if str(CORE) not in sys.path:
+    sys.path.insert(0, str(CORE))
+
+import jobs  # noqa: E402  — needs CORE on sys.path first
+
 API_KEY = os.getenv("LISTJET_API_KEY", "")
 # Auth is required by default. Set LISTJET_ALLOW_NO_AUTH=1 to explicitly
 # run without an API key (local dev only) — an unset/empty LISTJET_API_KEY
@@ -98,6 +153,28 @@ TIMEOUT_S = int(os.getenv("LISTJET_TIMEOUT", "300"))
 STREAM_DEADLINE_S = int(os.getenv("LISTJET_STREAM_TIMEOUT", "170"))
 FINALIZE_TIMEOUT_S = int(os.getenv("LISTJET_FINALIZE_TIMEOUT", "50"))
 
+# ── Background job worker ────────────────────────────────────────────────
+# Jobs have NO request attached, so none of the ceilings above apply — the
+# whole reason the queue exists is that Vercel's 300s function limit made
+# large runs impossible and wasn't ours to raise. What remains is a generous
+# absolute cap so a genuinely stuck pipeline can't hold a worker slot (and
+# the customer's quota) forever.
+JOB_TIMEOUT_S = int(os.getenv("LISTJET_JOB_TIMEOUT", "1800"))
+JOB_POLL_SECONDS = int(os.getenv("LISTJET_JOB_POLL_SECONDS", "5"))
+# A job whose heartbeat goes quiet for this long is assumed dead (worker
+# killed by a deploy/restart/OOM) and is failed so its quota comes back.
+# Must comfortably exceed JOB_TIMEOUT_S or a slow-but-healthy run gets
+# reaped out from under itself.
+JOB_STALE_SECONDS = int(os.getenv("LISTJET_JOB_STALE_SECONDS", str(JOB_TIMEOUT_S + 300)))
+# Progress writes are throttled to this — the pipeline emits an event per
+# item, and a 500-item run writing 500 rows would be pure noise against a UI
+# that polls every 2s.
+JOB_PROGRESS_INTERVAL_S = 2.0
+
+# Set by POST /jobs/claim-hint so a freshly enqueued job starts in ~0s
+# instead of waiting out the poll interval.
+_job_wakeup = asyncio.Event()
+
 # Cap how many pipeline subprocesses run at once. Each one is a real Python
 # process doing network I/O + CSV building — unbounded concurrency on a
 # small instance (e.g. Render free tier) can OOM or starve every other
@@ -143,7 +220,10 @@ class GenerateRequest(BaseModel):
     # The endpoint validates that at least one is fully provided.
     keyword: str | None = Field(default=None, max_length=120)
     seller: str | None = Field(default=None, max_length=80)
-    item_ids: list[str] | None = Field(default=None, max_length=200)
+    # 500, raised from 200: the job queue removed the request-timeout
+    # ceiling that made large runs unsafe. Kept in sync with
+    # MAX_ITEMS_PER_RUN in listjet-web/lib/generation-request.ts.
+    item_ids: list[str] | None = Field(default=None, max_length=500)
     min_price: float | None = Field(default=None, ge=0)
     max_price: float | None = Field(default=None, ge=0)
     condition: str = Field(default="ANY", pattern="^(ANY|NEW|USED)$")
@@ -209,7 +289,7 @@ class GenerateRequest(BaseModel):
     # Item ids the user explicitly chose to KEEP even though they were
     # already listed before — the dedupe registry skips repeats by default,
     # and the UI asks the user per item whether to keep or skip.
-    allow_duplicates: list[str] | None = Field(default=None, max_length=200)
+    allow_duplicates: list[str] | None = Field(default=None, max_length=500)
 
     # ── Listing description theme ──────────────────────────────────
     # "dark" (default), "light", or "slate"; optional custom colours.
@@ -282,9 +362,331 @@ def _sync_taxonomy_on_startup() -> None:
     threading.Thread(target=_run, name="taxonomy-sync", daemon=True).start()
 
 
+# ════════════════════════════════════════════════════════════════════
+#  BACKGROUND GENERATION WORKER
+# ════════════════════════════════════════════════════════════════════
+# Claims queued generation_jobs rows and runs them with no request attached.
+# See core/jobs.py for why this exists and supabase-migration-generation-jobs
+# .sql for the schema + atomic claim.
+#
+# Everything in core/jobs.py is BLOCKING requests-based I/O (same pattern as
+# core/dedupe.py), so every call is dispatched through asyncio.to_thread —
+# calling them directly would stall the entire FastAPI process on each poll.
+
+_worker_state: dict[str, object] = {"last_poll_at": None, "running_job": None}
+
+
+async def _run_job(job: dict) -> None:
+    """Execute one claimed job end to end and write its terminal state."""
+    job_id = str(job["id"])
+    user_id = str(job["user_id"])
+    account_id = str(job["store_id"])
+    granted = int(job.get("granted") or 0)
+    request_payload = job.get("request") or {}
+
+    run_id = uuid.uuid4().hex[:12]
+    workdir = Path(tempfile.gettempdir()) / f"listjet_job_{run_id}"
+    workdir.mkdir(parents=True, exist_ok=True)
+
+    proc: asyncio.subprocess.Process | None = None
+    stdout_task: asyncio.Task | None = None
+    rows_produced = 0
+    canceled = False
+
+    try:
+        # The stored request was sanitized by the web enqueue route, but it
+        # still has to survive Pydantic here — the worker is replaying data
+        # from a table, and a malformed row shouldn't crash the loop.
+        try:
+            req = GenerateRequest(**request_payload)
+        except Exception as exc:
+            await asyncio.to_thread(
+                jobs.finish, job_id, "failed",
+                error=f"This run's saved settings couldn't be read back: {exc}",
+            )
+            await asyncio.to_thread(jobs.release_quota, user_id, granted)
+            return
+
+        item_ids = [i for i in (req.item_ids or []) if _ITEM_ID_RE.match(i)]
+        cfg_path = _write_run_config(req, workdir)
+        cmd, _max_items = _build_cmd(req, account_id, item_ids, workdir, cfg_path, events=True)
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, cwd=str(CORE),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        # Same concurrent-drain requirement as the streaming endpoint: the
+        # child writes its whole result to stdout at the end, and if nobody
+        # is reading, a payload bigger than the pipe buffer deadlocks both
+        # sides forever. See the long comment in _stream_generation.
+        stdout_chunks: list[bytes] = []
+
+        async def _drain_stdout() -> None:
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    return
+                stdout_chunks.append(chunk)
+
+        stdout_task = asyncio.ensure_future(_drain_stdout())
+
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + JOB_TIMEOUT_S
+        last_progress_write = 0.0
+        last_cancel_check = 0.0
+        stderr_tail: list[str] = []
+        timed_out = False
+
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                line = await asyncio.wait_for(proc.stderr.readline(), timeout=min(remaining, 30))
+            except asyncio.TimeoutError:
+                if loop.time() >= deadline:
+                    timed_out = True
+                    break
+                # Not dead, just quiet (a slow eBay call). Keep the heartbeat
+                # fresh so the reaper doesn't mistake this for a dead worker.
+                await asyncio.to_thread(jobs.heartbeat, job_id)
+                continue
+            if not line:
+                break
+
+            text = line.decode("utf-8", errors="replace").rstrip("\n")
+            if text.startswith("@@EVT@@"):
+                try:
+                    event = json.loads(text[len("@@EVT@@"):])
+                except json.JSONDecodeError:
+                    continue
+                now = loop.time()
+                if now - last_progress_write >= JOB_PROGRESS_INTERVAL_S:
+                    last_progress_write = now
+                    await asyncio.to_thread(jobs.update_progress, job_id, event)
+            else:
+                stderr_tail.append(text)
+                if len(stderr_tail) > 200:
+                    stderr_tail.pop(0)
+
+            # Cancellation is cooperative — checked between events rather
+            # than mid-item, so a canceled run still reconciles against the
+            # rows it actually produced instead of guessing.
+            now = loop.time()
+            if now - last_cancel_check >= 3.0:
+                last_cancel_check = now
+                if await asyncio.to_thread(jobs.is_cancel_requested, job_id):
+                    canceled = True
+                    break
+
+        if timed_out or canceled:
+            status = "canceled" if canceled else "failed"
+            message = (
+                "Canceled — your unused quota has been returned."
+                if canceled
+                else f"This run exceeded the {JOB_TIMEOUT_S // 60}-minute limit and was stopped."
+            )
+            await asyncio.to_thread(jobs.finish, job_id, status, error=message)
+            await asyncio.to_thread(jobs.release_quota, user_id, granted)
+            return
+
+        try:
+            await asyncio.wait_for(stdout_task, timeout=FINALIZE_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            pass
+        stdout_bytes = b"".join(stdout_chunks)
+        await proc.wait()
+
+        try:
+            result = json.loads(stdout_bytes.decode("utf-8", errors="replace").strip().splitlines()[-1])
+        except Exception:
+            report_error(
+                "job produced no parseable JSON",
+                job_id=job_id,
+                exit_code=proc.returncode,
+                stderr_tail=" | ".join(stderr_tail[-40:]) or "(empty)",
+            )
+            await asyncio.to_thread(
+                jobs.finish, job_id, "failed",
+                error="Something went wrong while generating your listings. Please try again.",
+            )
+            await asyncio.to_thread(jobs.release_quota, user_id, granted)
+            return
+
+        status = result.get("status")
+        if status == "success":
+            payload = _finalize_success(result)
+            rows_produced = int(payload.get("rows") or 0)
+            await asyncio.to_thread(jobs.finish, job_id, "succeeded", result=payload)
+        elif status == "empty":
+            await asyncio.to_thread(
+                jobs.finish, job_id, "succeeded",
+                result={
+                    "status": "empty",
+                    "message": result.get("message", "No new items."),
+                    "duplicates": result.get("duplicates", []),
+                },
+            )
+        else:
+            errors = result.get("errors") or ["unknown error"]
+            await asyncio.to_thread(
+                jobs.finish, job_id, "failed",
+                error="; ".join(str(e) for e in errors)[:500],
+            )
+
+        # Reconcile: hand back everything reserved but not produced.
+        await asyncio.to_thread(jobs.release_quota, user_id, max(0, granted - rows_produced))
+
+    except Exception as exc:
+        report_error("job crashed", job_id=job_id, user_id=user_id)
+        await asyncio.to_thread(
+            jobs.finish, job_id, "failed",
+            error="Something went wrong while generating your listings. Please try again.",
+        )
+        await asyncio.to_thread(jobs.release_quota, user_id, max(0, granted - rows_produced))
+        del exc
+    finally:
+        if stdout_task is not None and not stdout_task.done():
+            stdout_task.cancel()
+            try:
+                await stdout_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+            except Exception:
+                logger.exception("failed to kill job subprocess (job %s)", job_id)
+        try:
+            import shutil
+            shutil.rmtree(workdir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+async def _job_worker_loop() -> None:
+    """Poll for queued jobs forever. One job at a time per worker process."""
+    if not jobs.configured:
+        jobs._warn_unconfigured()
+        return
+
+    logger.info("generation worker started (poll=%ss, job timeout=%ss)", JOB_POLL_SECONDS, JOB_TIMEOUT_S)
+
+    while True:
+        try:
+            _worker_state["last_poll_at"] = datetime.now(timezone.utc).isoformat()
+
+            # Return quota for jobs whose worker died mid-run. Nothing else
+            # would ever notice — the process that would have noticed is the
+            # one that died.
+            for stale in await asyncio.to_thread(jobs.reap_stale, JOB_STALE_SECONDS):
+                logger.warning("reaped stale job %s", stale.get("id"))
+                await asyncio.to_thread(
+                    jobs.release_quota, str(stale.get("user_id")), int(stale.get("granted") or 0)
+                )
+
+            job = await asyncio.to_thread(jobs.claim_job)
+            if job:
+                account_id = str(job.get("store_id") or "")
+                # Respect the same guards the request paths use, so a queued
+                # job can't stampede past the concurrency limits.
+                async with _active_accounts_lock:
+                    if account_id in _active_accounts:
+                        # Another path is already generating for this store.
+                        # Put the job back and retry on the next tick.
+                        await asyncio.to_thread(
+                            jobs._patch, str(job["id"]), {"status": "queued", "started_at": None}
+                        )
+                        job = None
+                    else:
+                        _active_accounts.add(account_id)
+
+                if job:
+                    await _generation_slots.acquire()
+                    _worker_state["running_job"] = str(job["id"])
+                    try:
+                        await _run_job(job)
+                    finally:
+                        _worker_state["running_job"] = None
+                        _generation_slots.release()
+                        async with _active_accounts_lock:
+                            _active_accounts.discard(account_id)
+                    continue  # go straight back for the next job
+
+        except asyncio.CancelledError:
+            logger.info("generation worker stopping")
+            raise
+        except Exception:
+            report_error("generation worker tick failed — continuing")
+
+        # Sleep until the next tick, or wake early when a job is enqueued.
+        try:
+            await asyncio.wait_for(_job_wakeup.wait(), timeout=JOB_POLL_SECONDS)
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            _job_wakeup.clear()
+
+
+@app.on_event("startup")
+async def _start_job_worker() -> None:
+    app.state.job_worker = asyncio.create_task(_job_worker_loop())
+
+
+@app.on_event("shutdown")
+async def _stop_job_worker() -> None:
+    task = getattr(app.state, "job_worker", None)
+    if task:
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+@app.post("/jobs/claim-hint")
+def claim_hint(x_api_key: str = Header(default="")):
+    """
+    Nudge the worker to poll immediately.
+
+    Purely a latency optimisation — the job is already durably queued, so if
+    this never arrives it just starts up to one poll interval later. The web
+    enqueue route calls it fire-and-forget for exactly that reason.
+    """
+    _check_api_key(x_api_key)
+    _job_wakeup.set()
+    return {"ok": True}
+
+
 @app.get("/health")
 def health():
-    return {"ok": True, "creds": _has_ebay_creds()}
+    """
+    Liveness plus the two things worth alerting on: whether the generation
+    worker is still polling, and how much eBay keyset quota is left.
+    """
+    from auth import usage_snapshot  # noqa: PLC0415
+
+    try:
+        keysets = usage_snapshot()
+    except Exception:
+        keysets = {}
+
+    return {
+        "ok": True,
+        "creds": _has_ebay_creds(),
+        "worker": {
+            "enabled": jobs.configured,
+            "last_poll_at": _worker_state.get("last_poll_at"),
+            "running_job": _worker_state.get("running_job"),
+        },
+        "ebay_keysets": keysets,
+    }
 
 
 class PreviewRequest(BaseModel):
@@ -702,9 +1104,15 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
             # Logged as separate lines (not one multi-line message) so it's
             # actually visible in log viewers that truncate or collapse
             # multi-line entries.
-            logger.error("streamed pipeline run %s produced no parseable JSON (exit=%s)", run_id, proc.returncode)
-            logger.error("run %s stdout was %d byte(s): %r", run_id, len(stdout_bytes), stdout_text[-2000:])
-            logger.error("run %s stderr tail (%d line(s)): %s", run_id, len(stderr_tail), " | ".join(stderr_tail[-40:]) or "(empty)")
+            report_error(
+                "streamed pipeline run produced no parseable JSON",
+                run_id=run_id,
+                exit_code=proc.returncode,
+                stdout_bytes=len(stdout_bytes),
+                stdout_tail=stdout_text[-2000:],
+                stderr_lines=len(stderr_tail),
+                stderr_tail=" | ".join(stderr_tail[-40:]) or "(empty)",
+            )
             yield sse({"type": "error", "status_code": 500,
                        "message": "Something went wrong while generating your listings. "
                                   "Please try again — if this keeps happening, contact support."})
@@ -944,9 +1352,14 @@ def _run_generation(req: GenerateRequest, account_id: str, item_ids: list[str]) 
         try:
             result = json.loads(proc.stdout.strip().splitlines()[-1])
         except Exception:
-            logger.error("pipeline run %s produced no parseable JSON (exit=%s)", run_id, proc.returncode)
-            logger.error("run %s stdout was %d byte(s): %r", run_id, len(proc.stdout), proc.stdout[-2000:])
-            logger.error("run %s stderr was %d byte(s): %r", run_id, len(proc.stderr), proc.stderr[-2000:])
+            report_error(
+                "pipeline run produced no parseable JSON",
+                run_id=run_id,
+                exit_code=proc.returncode,
+                stdout_bytes=len(proc.stdout),
+                stdout_tail=proc.stdout[-2000:],
+                stderr_tail=proc.stderr[-2000:],
+            )
             raise HTTPException(
                 500, "Something went wrong while generating your listings. "
                 "Please try again — if this keeps happening, contact support."
