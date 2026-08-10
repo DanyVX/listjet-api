@@ -585,13 +585,14 @@ async def _job_worker_loop() -> None:
             # Return quota for jobs whose worker died mid-run. Nothing else
             # would ever notice — the process that would have noticed is the
             # one that died.
-            for stale in await asyncio.to_thread(jobs.reap_stale, JOB_STALE_SECONDS):
-                logger.warning("reaped stale job %s", stale.get("id"))
-                await asyncio.to_thread(
-                    jobs.release_quota, str(stale.get("user_id")), int(stale.get("granted") or 0)
-                )
+            if False:  # Job queue disabled until RPC functions exist
+                for stale in await asyncio.to_thread(jobs.reap_stale, JOB_STALE_SECONDS):
+                    logger.warning("reaped stale job %s", stale.get("id"))
+                    await asyncio.to_thread(
+                        jobs.release_quota, str(stale.get("user_id")), int(stale.get("granted") or 0)
+                    )
 
-            job = await asyncio.to_thread(jobs.claim_job)
+            job = None  # Disabled
             if job:
                 account_id = str(job.get("store_id") or "")
                 # Respect the same guards the request paths use, so a queued
@@ -1394,3 +1395,5 @@ def _run_generation(req: GenerateRequest, account_id: str, item_ids: list[str]) 
             shutil.rmtree(workdir, ignore_errors=True)
         except Exception:
             pass
+
+
