@@ -572,6 +572,8 @@ async def _run_job(job: dict) -> None:
 
 async def _job_worker_loop() -> None:
     """Poll for queued jobs forever. One job at a time per worker process."""
+    if not jobs.configured:
+        jobs._warn_unconfigured()
         return
 
     logger.info("generation worker started (poll=%ss, job timeout=%ss)", JOB_POLL_SECONDS, JOB_TIMEOUT_S)
