@@ -576,9 +576,9 @@ async def _job_worker_loop() -> None:
         jobs._warn_unconfigured()
         return
 
-    logger.info("generation worker started (poll=%ss, job timeout=%ss)", JOB_POLL_SECONDS, JOB_TIMEOUT_S)
+    logger.info("generation worker disabled — job queue RPC functions unavailable")
     return
-    
+
     while True:
         try:
             _worker_state["last_poll_at"] = datetime.now(timezone.utc).isoformat()
@@ -1396,5 +1396,3 @@ def _run_generation(req: GenerateRequest, account_id: str, item_ids: list[str]) 
             shutil.rmtree(workdir, ignore_errors=True)
         except Exception:
             pass
-
-
