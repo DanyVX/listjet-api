@@ -571,65 +571,128 @@ async def _run_job(job: dict) -> None:
 
 
 async def _job_worker_loop() -> None:
-    """Poll for queued jobs forever. One job at a time per worker process."""
+    """
+    Poll Supabase for queued generation jobs and execute them in the
+    background. There is deliberately no HTTP request attached to this work,
+    so large runs are not limited by Vercel's request timeout.
+
+    core/jobs.py uses blocking requests, so every queue operation is dispatched
+    through asyncio.to_thread. Calling jobs.claim_job() directly from this
+    coroutine would block the entire FastAPI event loop while Supabase responds.
+    """
     if not jobs.configured:
         jobs._warn_unconfigured()
         return
 
-    logger.info("generation worker disabled — job queue RPC functions unavailable")
-    return
+    logger.info(
+        "generation worker started (poll=%ss, timeout=%ss, stale=%ss)",
+        JOB_POLL_SECONDS,
+        JOB_TIMEOUT_S,
+        JOB_STALE_SECONDS,
+    )
+
+    # Reaping on every five-second poll is unnecessary traffic. A dead worker
+    # only needs to be detected within the stale window, so once per minute is
+    # plenty while still making recovery reasonably quick.
+    reap_interval = int(os.getenv("LISTJET_JOB_REAP_INTERVAL", "60"))
+    last_reap_at = 0.0
 
     while True:
         try:
+            now = asyncio.get_running_loop().time()
             _worker_state["last_poll_at"] = datetime.now(timezone.utc).isoformat()
 
-            # Return quota for jobs whose worker died mid-run. Nothing else
-            # would ever notice — the process that would have noticed is the
-            # one that died.
-            if False:  # Job queue disabled until RPC functions exist
-                for stale in await asyncio.to_thread(jobs.reap_stale, JOB_STALE_SECONDS):
-                    logger.warning("reaped stale job %s", stale.get("id"))
-                    await asyncio.to_thread(
-                        jobs.release_quota, str(stale.get("user_id")), int(stale.get("granted") or 0)
+            # Return quota for jobs whose worker died mid-run. The RPC marks
+            # those rows failed and returns the affected rows; quota release
+            # stays here so all quota arithmetic remains in one place.
+            if now - last_reap_at >= max(1, reap_interval):
+                last_reap_at = now
+                stale_jobs = await asyncio.to_thread(
+                    jobs.reap_stale, JOB_STALE_SECONDS
+                )
+                for stale in stale_jobs:
+                    stale_id = str(stale.get("id") or "")
+                    stale_user = str(stale.get("user_id") or "")
+                    stale_granted = int(stale.get("granted") or 0)
+                    logger.warning(
+                        "reaped stale generation job %s (user=%s, granted=%s)",
+                        stale_id,
+                        stale_user,
+                        stale_granted,
                     )
-
-            job = None  # Disabled
-            if job:
-                account_id = str(job.get("store_id") or "")
-                # Respect the same guards the request paths use, so a queued
-                # job can't stampede past the concurrency limits.
-                async with _active_accounts_lock:
-                    if account_id in _active_accounts:
-                        # Another path is already generating for this store.
-                        # Put the job back and retry on the next tick.
+                    if stale_user and stale_granted > 0:
                         await asyncio.to_thread(
-                            jobs._patch, str(job["id"]), {"status": "queued", "started_at": None}
+                            jobs.release_quota, stale_user, stale_granted
                         )
-                        job = None
-                    else:
-                        _active_accounts.add(account_id)
 
-                if job:
-                    await _generation_slots.acquire()
-                    _worker_state["running_job"] = str(job["id"])
-                    try:
-                        await _run_job(job)
-                    finally:
-                        _worker_state["running_job"] = None
-                        _generation_slots.release()
-                        async with _active_accounts_lock:
-                            _active_accounts.discard(account_id)
-                    continue  # go straight back for the next job
+            # claim_generation_job() performs the atomic SELECT/UPDATE inside
+            # Postgres using FOR UPDATE SKIP LOCKED. Never replace this with a
+            # separate SELECT followed by UPDATE or two worker processes could
+            # run the same customer job twice.
+            job = await asyncio.to_thread(jobs.claim_job)
+
+            if job:
+                job_id = str(job.get("id") or "")
+                account_id = str(job.get("store_id") or "")
+
+                if not job_id:
+                    logger.error("claim_job returned a row without an id; ignoring it")
+                else:
+                    # Respect the same per-store guard used by the request
+                    # endpoints. A queued job must never race another run for
+                    # the same store and double-generate/bill listings.
+                    async with _active_accounts_lock:
+                        if account_id in _active_accounts:
+                            logger.info(
+                                "job %s claimed but store %s is already active; returning job to queue",
+                                job_id,
+                                account_id or "<none>",
+                            )
+                            await asyncio.to_thread(
+                                jobs._patch,
+                                job_id,
+                                {"status": "queued", "started_at": None},
+                            )
+                            job = None
+                        else:
+                            _active_accounts.add(account_id)
+
+                    if job:
+                        # This is normally immediately available because the
+                        # worker is the only consumer in this process, but keep
+                        # the semaphore here so the same guard remains valid if
+                        # worker execution is expanded later.
+                        acquired = False
+                        try:
+                            await _generation_slots.acquire()
+                            acquired = True
+                            _worker_state["running_job"] = job_id
+                            await _run_job(job)
+                        finally:
+                            _worker_state["running_job"] = None
+                            if acquired:
+                                _generation_slots.release()
+                            async with _active_accounts_lock:
+                                _active_accounts.discard(account_id)
+
+                        # A job was just completed, so immediately try the next
+                        # one instead of sleeping for the normal poll interval.
+                        continue
 
         except asyncio.CancelledError:
             logger.info("generation worker stopping")
             raise
         except Exception:
+            # A broken poll/claim/reap must never kill the worker task. The next
+            # loop iteration can recover from transient Supabase/network errors.
             report_error("generation worker tick failed — continuing")
 
-        # Sleep until the next tick, or wake early when a job is enqueued.
+        # Sleep until the next scheduled poll, or wake immediately when the web
+        # enqueue route calls POST /jobs/claim-hint.
         try:
-            await asyncio.wait_for(_job_wakeup.wait(), timeout=JOB_POLL_SECONDS)
+            await asyncio.wait_for(
+                _job_wakeup.wait(), timeout=max(0.1, JOB_POLL_SECONDS)
+            )
         except asyncio.TimeoutError:
             pass
         finally:
