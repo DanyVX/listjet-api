@@ -577,7 +577,8 @@ async def _job_worker_loop() -> None:
         return
 
     logger.info("generation worker started (poll=%ss, job timeout=%ss)", JOB_POLL_SECONDS, JOB_TIMEOUT_S)
-
+    return
+    
     while True:
         try:
             _worker_state["last_poll_at"] = datetime.now(timezone.utc).isoformat()
