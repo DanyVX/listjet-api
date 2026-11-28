@@ -401,6 +401,9 @@ def _duplicate_entry(item_id: str, title: str, record: dict) -> dict:
     """
     return {
         "item_id": item_id,
+        "match_state": (record or {}).get("state") or "legacy_processed",
+        "matched_at": (record or {}).get("updated_at") or (record or {}).get("first_seen", ""),
+        "match_reason": "Previously processed in ListJet",
         "title": (title or "")[:120],
         # ISO date the item was first listed (from the dedupe registry).
         "first_seen": (record or {}).get("first_seen", ""),
@@ -472,7 +475,7 @@ def items_from_ids(settings: dict) -> list:
             continue
         fresh.append({"legacyItemId": iid})
     if already_listed:
-        log(f"[main] {already_listed} item number(s) skipped — already listed previously.")
+        log(f"[main] {already_listed} item number(s) skipped — previously processed.")
     log(f"[main] {len(fresh)} item number(s) to process.\n")
     emit("stage", stage="searching", status="done", found=len(fresh), skipped=already_listed)
     settings["_duplicates_skipped"] = duplicates
@@ -528,7 +531,7 @@ def fetch_and_build(summaries: list, settings: dict) -> tuple[list, dict]:
             low_confidence += 1
             # Still mark it seen — re-fetching the same bad listing on every
             # future run wastes API quota for a result we already rejected.
-            dedupe.mark_seen(seller_id, account_id=account_id, meta={"title": title_preview})
+            dedupe.mark_seen(seller_id, account_id=account_id, meta={"title": title_preview}, state="rejected")
             emit("item", index=idx, total=len(summaries), item_id=seller_id,
                  title=title_preview, status="skipped", reason="; ".join(verdict["reasons"]))
             continue
@@ -568,7 +571,7 @@ def main() -> None:
             dedupe.update_stats()
             if item_mode:
                 message = ("Every item number you provided has already been "
-                           "listed previously — nothing new to generate.")
+                           "processed previously — nothing new to generate.")
             else:
                 message = "No new items found (all seen or no results)."
             if JSON_MODE:
