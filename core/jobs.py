@@ -130,6 +130,7 @@ def finish(
     result: Optional[dict] = None,
     error: Optional[str] = None,
     run_id: Optional[str] = None,
+    error_code: Optional[str] = None,
 ) -> None:
     """Terminal state. status is one of succeeded|failed|canceled."""
     patch: dict[str, Any] = {"status": status, "finished_at": "now()"}
@@ -139,6 +140,8 @@ def finish(
         # Postgres text columns reject NUL bytes, and a truncated traceback
         # is more useful in the UI than a wall of text.
         patch["error"] = error.replace("\x00", "")[:2000]
+    if error_code is not None:
+        patch["error_code"] = error_code
     if run_id is not None:
         patch["run_id"] = run_id
     _patch(job_id, patch)
@@ -170,7 +173,7 @@ def reap_stale(stale_seconds: int = 900) -> list[dict]:
     return rows if isinstance(rows, list) else []
 
 
-def release_quota(user_id: str, amount: int) -> None:
+def release_quota(user_id: str, amount: int, job_id: str = "") -> str:
     """
     Hand unused reservation back via the same RPC the web app uses.
 
@@ -178,18 +181,23 @@ def release_quota(user_id: str, amount: int) -> None:
     at enqueue, the worker releases whatever wasn't produced. If this fails
     the customer is over-charged, so it's logged loudly rather than ignored.
     """
-    if not configured or amount <= 0:
-        return
-    try:
-        resp = requests.post(
-            f"{_RPC_URL}/release_listing_usage",
-            headers=_HEADERS,
-            json={"p_user_id": user_id, "p_release": int(amount), "p_daily_tracking": True},
-            timeout=15,
-        )
-        resp.raise_for_status()
-    except requests.RequestException as exc:
-        print(f"  [JOBS] ERROR: could not release {amount} quota for user {user_id} ({exc})")
+    if amount <= 0 or not configured:
+        outcome = "unknown"
+    else:
+        try:
+            resp = requests.post(
+                f"{_RPC_URL}/release_listing_usage", headers=_HEADERS,
+                json={"p_user_id": user_id, "p_release": int(amount), "p_daily_tracking": True}, timeout=15,
+            )
+            resp.raise_for_status()
+            outcome = "released"
+        except requests.RequestException as exc:
+            print(f"  [JOBS] ERROR: could not release {amount} quota for user {user_id} ({exc})")
+            outcome = "release_pending"
+    if job_id and configured:
+        _patch(job_id, {"quota_status": outcome})
+    return outcome
+
 
 
 def _patch(job_id: str, payload: dict) -> None:

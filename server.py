@@ -36,7 +36,7 @@ from dotenv import load_dotenv
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 load_dotenv()
@@ -194,6 +194,18 @@ _ITEM_ID_RE = re.compile(r"^\d{9,19}$")
 _HEX_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 app = FastAPI(title="ListJet API", version="1.0")
+
+@app.exception_handler(HTTPException)
+async def structured_http_error(_request, exc):
+    from core.app_error import structured_error
+    detail = exc.detail
+    if isinstance(detail, dict):
+        payload = structured_error(detail.get("message", "Request failed"), detail.get("code", "UNKNOWN_ERROR"), detail.get("quota_status", "unknown"))
+    else:
+        payload = structured_error(detail)
+    # Keep `detail` for existing proxy routes while upgrading their parsers.
+    return JSONResponse(status_code=exc.status_code, content={**payload, "detail": payload["message"]}, headers=exc.headers)
+
 
 # CORS defaults to NO browser origins, not "*". Nothing in the product needs
 # it: listjet-web calls this API server-to-server from its own route handlers
@@ -404,7 +416,7 @@ async def _run_job(job: dict) -> None:
                 jobs.finish, job_id, "failed",
                 error=f"This run's saved settings couldn't be read back: {exc}",
             )
-            await asyncio.to_thread(jobs.release_quota, user_id, granted)
+            await asyncio.to_thread(jobs.release_quota, user_id, granted, job_id)
             return
 
         item_ids = [i for i in (req.item_ids or []) if _ITEM_ID_RE.match(i)]
@@ -490,7 +502,7 @@ async def _run_job(job: dict) -> None:
                 else f"This run exceeded the {JOB_TIMEOUT_S // 60}-minute limit and was stopped."
             )
             await asyncio.to_thread(jobs.finish, job_id, status, error=message)
-            await asyncio.to_thread(jobs.release_quota, user_id, granted)
+            await asyncio.to_thread(jobs.release_quota, user_id, granted, job_id)
             return
 
         try:
@@ -513,7 +525,7 @@ async def _run_job(job: dict) -> None:
                 jobs.finish, job_id, "failed",
                 error="Something went wrong while generating your listings. Please try again.",
             )
-            await asyncio.to_thread(jobs.release_quota, user_id, granted)
+            await asyncio.to_thread(jobs.release_quota, user_id, granted, job_id)
             return
 
         status = result.get("status")
@@ -535,10 +547,11 @@ async def _run_job(job: dict) -> None:
             await asyncio.to_thread(
                 jobs.finish, job_id, "failed",
                 error="; ".join(str(e) for e in errors)[:500],
+                error_code="EBAY_DAILY_LIMIT_EXCEEDED" if status == "quota_exhausted" else "UPSTREAM_ERROR",
             )
 
         # Reconcile: hand back everything reserved but not produced.
-        await asyncio.to_thread(jobs.release_quota, user_id, max(0, granted - rows_produced))
+        await asyncio.to_thread(jobs.release_quota, user_id, max(0, granted - rows_produced), job_id)
 
     except Exception as exc:
         report_error("job crashed", job_id=job_id, user_id=user_id)
@@ -546,7 +559,7 @@ async def _run_job(job: dict) -> None:
             jobs.finish, job_id, "failed",
             error="Something went wrong while generating your listings. Please try again.",
         )
-        await asyncio.to_thread(jobs.release_quota, user_id, max(0, granted - rows_produced))
+        await asyncio.to_thread(jobs.release_quota, user_id, max(0, granted - rows_produced), job_id)
         del exc
     finally:
         if stdout_task is not None and not stdout_task.done():
@@ -622,7 +635,7 @@ async def _job_worker_loop() -> None:
                     )
                     if stale_user and stale_granted > 0:
                         await asyncio.to_thread(
-                            jobs.release_quota, stale_user, stale_granted
+                            jobs.release_quota, stale_user, stale_granted, stale_id
                         )
 
             # claim_generation_job() performs the atomic SELECT/UPDATE inside
@@ -816,7 +829,12 @@ def item_preview(req: PreviewRequest, x_api_key: str = Header(default="")):
         "image": (detail.get("image") or {}).get("imageUrl", ""),
         "seller": (detail.get("seller") or {}).get("username", ""),
         "already_listed": already_listed,
+        "match_state": prior.get("state", "legacy_processed") if prior else None,
+        "matched_at": prior.get("updated_at") if prior else None,
+        "match_reason": "Previously processed in ListJet" if prior else None,
         "prior_listing": {
+            "match_state": prior.get("state", "legacy_processed"),
+            "matched_at": prior.get("updated_at", ""),
             "first_seen": prior.get("first_seen", ""),
             "our_price": prior.get("our_price", 0.0) or 0.0,
             "ebay_item_num": prior.get("ebay_item_num", ""),
@@ -890,11 +908,15 @@ def revise_csv(req: ReviseCsvRequest, x_api_key: str = Header(default="")):
     if str(CORE) not in sys.path:
         sys.path.insert(0, str(CORE))
     import build as _build  # noqa: PLC0415
+    from edited_row import validate_edited_row
 
     final_rows = []
     for i, item in enumerate(req.rows):
         original = dict(item.original)
         edits = dict(item.edits)
+        errors = validate_edited_row(edits)
+        if errors:
+            raise HTTPException(422, f"Row {i + 1}: " + "; ".join(errors.values()))
         for col, new_val in edits.items():
             if _is_locked_revise_column(col) and str(original.get(col, "")) != str(new_val):
                 raise HTTPException(
@@ -1048,6 +1070,9 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
     workdir.mkdir(parents=True, exist_ok=True)
 
     def sse(payload: dict) -> str:
+        if payload.get("type") == "error":
+            from core.app_error import structured_error
+            payload = {**structured_error(payload.get("message", "Generation failed"), payload.get("code", "UNKNOWN_ERROR"), payload.get("quota_status", "unknown")), **payload}
         return f"data: {json.dumps(payload)}\n\n"
 
     # Hoisted so the outer finally can always reach them. Starlette stops
@@ -1185,18 +1210,18 @@ async def _stream_generation(req: GenerateRequest, account_id: str, item_ids: li
 
         status = result.get("status")
         if status == "quota_exhausted":
-            yield sse({"type": "error", "status_code": 429,
+            yield sse({"type": "error", "status_code": 429, "code": "EBAY_DAILY_LIMIT_EXCEEDED", "quota_status": "unknown",
                        "message": "; ".join(result.get("errors", ["eBay daily call limit reached"]))})
             return
         if status == "auth_error":
             logger.error("streamed pipeline run %s auth error: %s", run_id, result.get("errors"))
-            yield sse({"type": "error", "status_code": 503,
+            yield sse({"type": "error", "status_code": 503, "code": "UPSTREAM_ERROR", "quota_status": "unknown",
                        "message": "The listing service is temporarily unavailable. Please try again shortly."})
             return
         if status == "error":
             errors = result.get("errors") or ["unknown error"]
             logger.warning("streamed pipeline run %s error: %s", run_id, errors)
-            yield sse({"type": "error", "status_code": 422,
+            yield sse({"type": "error", "status_code": 422, "code": "VALIDATION_ERROR", "quota_status": "unknown",
                        "message": "; ".join(str(e) for e in errors)[:500]})
             return
         if status == "empty":
@@ -1432,7 +1457,7 @@ def _run_generation(req: GenerateRequest, account_id: str, item_ids: list[str]) 
 
         status = result.get("status")
         if status == "quota_exhausted":
-            raise HTTPException(429, "; ".join(result.get("errors", ["eBay daily call limit reached"])))
+            raise HTTPException(429, {"code": "EBAY_DAILY_LIMIT_EXCEEDED", "message": "; ".join(result.get("errors", ["eBay daily call limit reached"])), "quota_status": "unknown"})
         if status == "auth_error":
             logger.error("pipeline run %s auth error: %s", run_id, result.get("errors"))
             raise HTTPException(

@@ -246,7 +246,7 @@ def is_seen(seller_item_id: str, account_id: str = "") -> bool:
     return _key(seller_item_id) in _load_account(_acct(account_id))
 
 
-def mark_seen(seller_item_id: str, account_id: str = "", meta: dict = None) -> None:
+def mark_seen(seller_item_id: str, account_id: str = "", meta: dict = None, state: str = "previewed") -> None:
     """
     Record a Seller Item ID as processed for the given account.
 
@@ -269,11 +269,15 @@ def mark_seen(seller_item_id: str, account_id: str = "", meta: dict = None) -> N
     if key in cache:
         return  # already recorded — don't touch first_seen
 
+    if state not in {"previewed", "rejected"}:
+        raise ValueError("Invalid generation lifecycle state")
     meta = meta or {}
     record = {
         "account_id": acct,
         "seller_item_id": key,
         "first_seen": _now(),
+        "state": state,
+        "updated_at": _now(),
         "sku": str(meta.get("sku", "")).strip(),
         "title": str(meta.get("title", "")).strip()[:120],
         "our_price": float(meta.get("our_price", 0.0) or 0.0),
@@ -347,7 +351,10 @@ def all_seen_ids(account_id: str = "") -> set:
 
 def get_record(seller_item_id: str, account_id: str = "") -> dict:
     """Return the full record for a Seller Item ID, or {} if not found."""
-    return _load_account(_acct(account_id)).get(_key(seller_item_id), {})
+    record = _load_account(_acct(account_id)).get(_key(seller_item_id), {})
+    if not record:
+        return {}
+    return {**record, "state": record.get("state") or "legacy_processed", "updated_at": record.get("updated_at") or record.get("first_seen", "")}
 
 
 def update_stats() -> None:
