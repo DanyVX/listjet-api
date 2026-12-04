@@ -497,7 +497,7 @@ async def _run_job(job: dict) -> None:
         if timed_out or canceled:
             status = "canceled" if canceled else "failed"
             message = (
-                "Canceled — your unused quota has been returned."
+                "Canceled — unused quota reconciliation is in progress."
                 if canceled
                 else f"This run exceeded the {JOB_TIMEOUT_S // 60}-minute limit and was stopped."
             )
