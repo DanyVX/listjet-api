@@ -1,5 +1,7 @@
 # ListJet
 
+> **Relaunch program:** Read [AGENTS.md](AGENTS.md) and [the backend handoff](docs/relaunch/README.md). The authoritative [relaunch plan](https://github.com/DanyVX/listjet-web/blob/main/docs/relaunch/ROADMAP.md) and [progress checkpoint](https://github.com/DanyVX/listjet-web/blob/main/docs/relaunch/PROGRESS.md) are maintained in listjet-web.
+
 **Generate eBay bulk-upload CSVs from any supplier — priced, deduplicated, upload-ready.**
 
 Point ListJet at any eBay seller, give it a keyword, and get back a CSV you can

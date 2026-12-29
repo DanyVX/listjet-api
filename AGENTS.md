@@ -1,0 +1,15 @@
+# ListJet API — contributor and coding agent instructions
+
+This is the Python half of ListJet's two-repository relaunch. **The canonical program lives in listjet-web, not in a separate backend roadmap.** Read the web repository's [AGENTS.md](https://github.com/DanyVX/listjet-web/blob/main/AGENTS.md) and [start here](https://github.com/DanyVX/listjet-web/blob/main/docs/relaunch/START_HERE.md), [current progress](https://github.com/DanyVX/listjet-web/blob/main/docs/relaunch/PROGRESS.md), [roadmap](https://github.com/DanyVX/listjet-web/blob/main/docs/relaunch/ROADMAP.md), [technical audit](https://github.com/DanyVX/listjet-web/blob/main/docs/relaunch/TECHNICAL_AUDIT.md), [QA](https://github.com/DanyVX/listjet-web/blob/main/docs/relaunch/QA.md) and [operations](https://github.com/DanyVX/listjet-web/blob/main/docs/relaunch/OPERATIONS.md). Read local README.md and SETUP.md, then inspect actual current refs/CI. Follow task dependencies, record commit pairs and update the canonical progress/decisions through the web repo.
+
+The owner requests agents to implement and verify instead of stopping at analysis. Routine reversible repository changes, local tests and normal branch/PR workflows are in scope, no need to repeatedly request product context. Actual tool permissions, private provider access, production mutations, spending/real payments, external agreements and destructive changes still require legitimate authorization. If blocked, document precise evidence and continue independent work. No force push, secret exposure, rate-limit circumvention, unauthorized data use, real listing publication or unapproved production/deployment costs. Both repos are public. Do not commit personal/customer/credential data.
+
+Backend-specific invariants:
+- Preserve `core/main.py` deterministic listing pipeline / CLI and backward compatibility as appropriate. Optional AI must not be required.
+- Drain subprocess stdout and stderr concurrently; maintain bounded memory and retry budget; never solve benchmark failures only by increasing timeouts.
+- `account_id` is store ID for the web product. Use database-backed ownership/leases and one active store job across processes; service-role is server-only.
+- Atomic, fenced state transitions and job-keyed idempotent reservation settlement must be coordinated with SQL in web repo; no separate contradictory quota logic.
+- Respect approved eBay API purpose, keyset limits and content rights. On shared quota accounting failure, fail safely in production. Never use arbitrary key cycling to evade rules.
+- Keep job/API/web error and progress contracts in sync. Communicate migrations, paired deploy order, test commands and rollback in PRs. Test synthetic fixtures before authorized live load. Use `python -m pytest tests/ -q` and `python -m compileall -q server.py core/`; report actual outcomes. Baseline green CI is not proof of live behavior.
+
+Read [relaunch handoff](docs/relaunch/README.md) and execute the first feasible open task from the canonical checkpoint.
