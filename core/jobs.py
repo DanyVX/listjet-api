@@ -99,7 +99,7 @@ def is_cancel_requested(job_id: str) -> bool:
         resp = requests.get(
             _REST_URL,
             headers=_HEADERS,
-            params={"id": f"eq.{job_id}", "select": "progress"},
+            params={"id": f"eq.{job_id}", "select": "cancel_requested,progress"},
             timeout=10,
         )
         resp.raise_for_status()
@@ -110,7 +110,7 @@ def is_cancel_requested(job_id: str) -> bool:
     if not rows:
         return False
     progress = rows[0].get("progress") or {}
-    return bool(progress.get("cancel_requested"))
+    return rows[0].get("cancel_requested") is True or progress.get("cancel_requested") is True
 
 
 def update_progress(job_id: str, progress: dict) -> None:

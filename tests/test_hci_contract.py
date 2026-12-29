@@ -61,6 +61,19 @@ class LifecycleTests(unittest.TestCase):
             post.side_effect = jobs.requests.RequestException("unavailable")
             self.assertEqual(jobs.release_quota("user", 5), "release_pending")
 
+    def test_cancellation_is_independent_of_progress_updates(self):
+        with patch.object(jobs, "configured", True), patch.object(jobs.requests, "get", create=True) as get, patch.object(jobs, "_patch") as write:
+            get.return_value = Mock()
+            get.return_value.json.return_value = [{"cancel_requested": True, "progress": {"stage": "search"}}]
+            jobs.update_progress("job", {"stage": "build"})
+            self.assertNotIn("cancel_requested", write.call_args.args[1])
+            self.assertTrue(jobs.is_cancel_requested("job"))
+            self.assertEqual(get.call_args.kwargs["params"]["select"], "cancel_requested,progress")
+            get.return_value.json.return_value = [{"cancel_requested": False, "progress": {"cancel_requested": True}}]
+            self.assertTrue(jobs.is_cancel_requested("job"))
+            get.return_value.json.return_value = [{"cancel_requested": False, "progress": {}}]
+            self.assertFalse(jobs.is_cancel_requested("job"))
+
 
 if __name__ == "__main__":
     unittest.main()
