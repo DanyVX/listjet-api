@@ -10,6 +10,7 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+import threading
 from unittest.mock import patch
 
 import pytest
@@ -66,13 +67,21 @@ def run_fixture(mode, count, directory):
         import dedupe
         import search
 
+        fetched = []
+        lock = threading.Lock()
+
+        def fetch_item(item_id):
+            with lock:
+                fetched.append(item_id)
+            return item(item_id)
+
         with patch.object(dedupe, "_configured", False), patch.object(
             ai_writer, "generate_listing_copy", return_value=None
         ), patch.object(search, "search_items", return_value=[item(i) for i in ids(count)]) as find, patch.object(
-            search, "fetch_detail", side_effect=item
-        ) as fetch:
+            search, "fetch_detail", new=fetch_item
+        ):
             pipeline["main"]()
-            assert fetch.call_count == count
+            assert sorted(fetched) == ids(count)
             assert find.call_count == (0 if mode == "ids" else 1)
 
 
